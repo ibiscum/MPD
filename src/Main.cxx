@@ -5,11 +5,10 @@
 #include "Main.hxx"
 #include "Instance.hxx"
 #include "CommandLine.hxx"
+#include "PlaylistDirectory.hxx"
 #include "PlaylistFile.hxx"
 #include "MusicChunk.hxx"
 #include "StateFile.hxx"
-#include "Mapper.hxx"
-#include "Permission.hxx"
 #include "Listen.hxx"
 #include "client/Config.hxx"
 #include "client/List.hxx"
@@ -27,6 +26,7 @@
 #include "event/Call.hxx"
 #include "fs/AllocatedPath.hxx"
 #include "fs/Config.hxx"
+#include "fs/glue/CheckFile.hxx" // for CheckDirectoryReadable()
 #include "playlist/PlaylistRegistry.hxx"
 #include "zeroconf/Glue.hxx"
 #include "decoder/DecoderList.hxx"
@@ -38,7 +38,6 @@
 #include "config/Check.hxx"
 #include "config/Data.hxx"
 #include "config/Param.hxx"
-#include "config/Path.hxx"
 #include "config/Defaults.hxx"
 #include "config/Option.hxx"
 #include "config/Domain.hxx"
@@ -48,10 +47,6 @@
 
 #ifdef __linux__
 #include "io/linux/ProcStatus.hxx"
-#endif
-
-#ifdef ENABLE_DAEMON
-#include "unix/Daemon.hxx"
 #endif
 
 #include "db/Features.hxx" // for ENABLE_DATABASE
@@ -81,22 +76,17 @@
 #endif
 
 #ifdef ANDROID
-#include "java/Global.hxx"
-#include "java/File.hxx"
 #include "android/Environment.hxx"
 #include "android/Context.hxx"
 #include "android/LogListener.hxx"
+#include "android/AudioFocus.hxx"
+#include "android/Bridge.hxx"
 #include "config/File.hxx"
 #include "fs/FileSystem.hxx"
-#include "org_musicpd_Bridge.h"
 #endif
 
 #ifdef ENABLE_DBUS
 #include "lib/dbus/Init.hxx"
-#endif
-
-#if defined(ENABLE_DAEMON) && defined(__APPLE__)
-#include "system/Error.hxx"
 #endif
 
 #ifdef ENABLE_SYSTEMD_DAEMON
@@ -109,41 +99,34 @@
 #include <clocale>
 #endif
 
+#ifndef _WIN32
+#include <unistd.h> // for geteuid()
+#endif
+
 #ifdef ANDROID
 Context *context;
 LogListener *logListener;
+AudioFocus *audio_focus;
 #endif
 
 Instance *global_instance;
 
-#ifdef ENABLE_DAEMON
+#ifndef _WIN32
 
 static void
-glue_daemonize_init(const CommandLineOptions &options,
-		    const ConfigData &config)
+CheckUserGroup(const ConfigData &config)
 {
-	auto pid_file = config.GetPath(ConfigOption::PID_FILE);
-
-#ifdef __linux__
-	if (options.systemd && pid_file != nullptr) {
-		pid_file = nullptr;
-		fprintf(stderr,
-			"Ignoring the 'pid_file' setting in systemd mode\n");
-	}
-#endif
-
-	daemonize_init(config.GetString(ConfigOption::USER),
-		       config.GetString(ConfigOption::GROUP),
-		       std::move(pid_file));
-
-	if (options.kill)
-		daemonize_kill();
+	if ((config.GetParam(ConfigOption::USER) != nullptr ||
+	     config.GetParam(ConfigOption::GROUP) != nullptr) &&
+	    geteuid() == 0)
+		throw std::runtime_error{"The settings \"user\" and \"group\" have been removed; "
+					 "please launch MPD as an unprivileged user"};
 }
 
 #endif
 
 static void
-glue_mapper_init(const ConfigData &config)
+glue_mapper_init(Instance &instance, const ConfigData &config)
 {
 	auto playlist_directory = config.GetPath(ConfigOption::PLAYLIST_DIR);
 
@@ -155,7 +138,10 @@ glue_mapper_init(const ConfigData &config)
 								  "playlists");
 #endif
 
-	mapper_init(std::move(playlist_directory));
+	if (playlist_directory != nullptr) {
+		CheckDirectoryReadable(playlist_directory);
+		instance.stored_playlists = std::make_unique<PlaylistDirectory>(std::move(playlist_directory));
+	}
 }
 
 #ifdef ENABLE_DATABASE
@@ -175,8 +161,8 @@ InitStorage(Instance &instance, EventLoop &event_loop,
 
 /**
  * Returns the database.  If this function returns false, this has not
- * succeeded, and the caller should create the database after the
- * process has been daemonized.
+ * succeeded, and the caller should create the database after
+ * initialization has finished.
  */
 static bool
 glue_db_init_and_load(Instance &instance, const ConfigData &config)
@@ -309,10 +295,6 @@ static inline void
 MainConfigured(const CommandLineOptions &options,
 	       const ConfigData &raw_config)
 {
-#ifdef ENABLE_DAEMON
-	daemonize_close_stdin();
-#endif
-
 #ifndef ANDROID
 	/* initialize locale */
 	std::setlocale(LC_CTYPE,"");
@@ -326,19 +308,22 @@ MainConfigured(const CommandLineOptions &options,
 	const ODBus::ScopeInit dbus_init;
 #endif
 
-	InitPathParser(raw_config);
 	const PartitionConfig partition_config{raw_config};
 
-#ifdef ENABLE_DAEMON
-	glue_daemonize_init(options, raw_config);
+#ifndef _WIN32
+	CheckUserGroup(raw_config);
 #endif
 
 	TagLoadConfig(raw_config);
 
 	log_init(raw_config, options.verbose, options.log_stderr);
 
-	Instance instance;
+	Instance instance{raw_config};
 	global_instance = &instance;
+
+#ifdef ANDROID
+	AndroidControl android_control{instance};
+#endif
 
 #ifdef ENABLE_NEIGHBOR_PLUGINS
 	instance.neighbors = std::make_unique<NeighborGlue>();
@@ -365,18 +350,11 @@ MainConfigured(const CommandLineOptions &options,
 
 	listen_global_init(raw_config, *instance.partitions.front().listener);
 
-#ifdef ENABLE_DAEMON
-	daemonize_set_user();
-	daemonize_begin(options.daemon);
-	AtScopeExit() { daemonize_finish(); };
-#endif
-
 	ConfigureFS(raw_config);
 	AtScopeExit() { DeinitFS(); };
 
-	glue_mapper_init(raw_config);
+	glue_mapper_init(instance, raw_config);
 
-	initPermissions(raw_config);
 	spl_global_init(raw_config);
 #ifdef ENABLE_ARCHIVE
 	const ScopeArchivePluginsInit archive_plugins_init{raw_config};
@@ -421,10 +399,6 @@ MainConfigured(const CommandLineOptions &options,
 
 	const ScopePlaylistPluginsInit playlist_plugins_init(raw_config);
 
-#ifdef ENABLE_DAEMON
-	daemonize_commit();
-#endif
-
 #ifdef ENABLE_DBUS
 	instance.inhibit_idle = raw_config.GetBool(ConfigOption::INHIBIT_IDLE, false);
 #endif
@@ -432,10 +406,7 @@ MainConfigured(const CommandLineOptions &options,
 #ifndef ANDROID
 	setup_log_output();
 
-	const ScopeSignalHandlersInit signal_handlers_init{
-		instance,
-		options.daemon,
-	};
+	const ScopeSignalHandlersInit signal_handlers_init{instance};
 #endif
 
 	instance.io_thread.Start();
@@ -569,21 +540,13 @@ LoadConfigFile(JNIEnv *env, ConfigData &config)
 {
 	/* try loading mpd.conf from
 	   "Android/data/org.musicpd/files/mpd.conf" (the app specific
-	   data directory) first */
+	   data directory) */
 	if (const auto dir = context->GetExternalFilesDir(env);
-	    !dir.IsNull() &&
-	    TryReadConfigFile(config, dir / Path::FromFS("mpd.conf")))
-		return;
-
-	/* if that fails, attempt to load "mpd.conf" from the root of
-	   the SD card (pre-0.23.9, ceases to work since Android
-	   12) */
-	if (const auto dir = Environment::getExternalStorageDirectory(env);
 	    !dir.IsNull())
 		TryReadConfigFile(config, dir / Path::FromFS("mpd.conf"));
 }
 
-static void
+void
 AndroidMain(JNIEnv *env)
 {
 	CommandLineOptions options;
@@ -592,86 +555,6 @@ AndroidMain(JNIEnv *env)
 	LoadConfigFile(env, raw_config);
 
 	MainConfigured(options, raw_config);
-}
-
-gcc_visibility_default
-JNIEXPORT void JNICALL
-Java_org_musicpd_Bridge_run(JNIEnv *env, jclass, jobject _context, jobject _logListener)
-{
-	Java::Init(env);
-	Java::Object::Initialise(env);
-	Java::File::Initialise(env);
-
-	Environment::Initialise(env);
-	AtScopeExit(env) { Environment::Deinitialise(env); };
-
-	Context::Initialise(env);
-
-	context = new Context(env, _context);
-	AtScopeExit() { delete context; };
-
-	if (_logListener != nullptr)
-		logListener = new LogListener(env, _logListener);
-	AtScopeExit() { delete logListener; };
-
-	try {
-		AndroidMain(env);
-	} catch (...) {
-		LogError(std::current_exception());
-	}
-}
-
-gcc_visibility_default
-JNIEXPORT void JNICALL
-Java_org_musicpd_Bridge_shutdown(JNIEnv *, jclass)
-{
-	if (global_instance != nullptr)
-		global_instance->event_loop.InjectBreak();
-}
-
-gcc_visibility_default
-JNIEXPORT void JNICALL
-Java_org_musicpd_Bridge_pause(JNIEnv *, jclass)
-{
-	if (global_instance != nullptr)
-		for (auto &partition : global_instance->partitions)
-			partition.pc.LockSetPause(true);
-}
-
-gcc_visibility_default
-JNIEXPORT void JNICALL
-Java_org_musicpd_Bridge_playPause(JNIEnv *, jclass)
-{
-	if (global_instance != nullptr)
-		for (auto &partition : global_instance->partitions)
-			partition.pc.LockPause();
-
-}
-
-gcc_visibility_default
-JNIEXPORT void JNICALL
-Java_org_musicpd_Bridge_playNext(JNIEnv *, jclass)
-{
-	if (global_instance != nullptr)
-		BlockingCall(global_instance->event_loop, [&](){
-			for (auto &partition : global_instance->partitions)
-				if (partition.playlist.playing) {
-					partition.PlayNext();
-				}
-		});
-}
-
-gcc_visibility_default
-JNIEXPORT void JNICALL
-Java_org_musicpd_Bridge_playPrevious(JNIEnv *, jclass)
-{
-	if (global_instance != nullptr)
-		BlockingCall(global_instance->event_loop, [&](){
-			for (auto &partition : global_instance->partitions)
-				if (partition.playlist.playing) {
-					partition.PlayPrevious();
-				}
-		});
 }
 
 #else
@@ -683,20 +566,6 @@ MainOrThrow(int argc, char *argv[])
 	ConfigData raw_config;
 
 	ParseCommandLine(argc, argv, options, raw_config);
-
-#if defined(ENABLE_DAEMON) && defined(__APPLE__)
-	if (options.daemon) {
-		// Fork before any Objective-C runtime initializations
-		pid_t pid = fork();
-		if (pid < 0)
-			throw MakeErrno("fork() failed");
-
-		if (pid > 0) {
-			// Parent process: exit immediately
-			_exit(0);
-		}
-	}
-#endif
 
 	MainConfigured(options, raw_config);
 }

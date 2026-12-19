@@ -2,9 +2,11 @@
 // Copyright The Music Player Daemon Project
 
 #include "LameEncoderPlugin.hxx"
+#include "MpegSampleRate.hxx"
 #include "../EncoderAPI.hxx"
 #include "pcm/AudioFormat.hxx"
 #include "lib/fmt/RuntimeError.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/CNumberParser.hxx"
 #include "util/ReusableArray.hxx"
 #include "util/SpanCast.hxx"
@@ -17,7 +19,7 @@
 class LameEncoder final : public Encoder {
 	lame_global_flags *const gfp;
 
-	ReusableArray<std::byte, 32768> output_buffer;
+	ReusableArray<std::byte, 32_KiB> output_buffer;
 	std::span<const std::byte> output{};
 
 public:
@@ -32,6 +34,7 @@ public:
 	LameEncoder &operator=(const LameEncoder &) = delete;
 
 	/* virtual methods from class Encoder */
+	void End() override;
 	void Write(std::span<const std::byte> src) override;
 	std::span<const std::byte> Read(std::span<std::byte> buffer) noexcept override;
 };
@@ -62,9 +65,10 @@ PreparedLameEncoder::PreparedLameEncoder(const ConfigBlock &block)
 
 		quality = float(ParseDouble(value, &endptr));
 
-		if (*endptr != '\0' || quality < -1.0f || quality > 10.0f)
+		/* lame_set_VBR_q() accepts only 0 to 9 */
+		if (*endptr != '\0' || quality < 0.0f || quality > 9.0f)
 			throw FmtRuntimeError("quality {:?} is not a number in the "
-					      "range -1 to 10",
+					      "range 0 to 9",
 					      value);
 
 		if (block.GetBlockValue("bitrate") != nullptr)
@@ -94,7 +98,7 @@ static void
 lame_encoder_setup(lame_global_flags *gfp, float quality, int bitrate,
 		   const AudioFormat &audio_format)
 {
-	if (quality >= -1.0f) {
+	if (quality >= 0.0f) {
 		/* a quality was configured (VBR) */
 
 		if (0 != lame_set_VBR(gfp, vbr_rh))
@@ -127,6 +131,7 @@ PreparedLameEncoder::Open(AudioFormat &audio_format)
 {
 	audio_format.format = SampleFormat::S16;
 	audio_format.channels = LameEncoder::CHANNELS;
+	audio_format.sample_rate = LimitMpegSampleRate(audio_format.sample_rate);
 
 	auto gfp = lame_init();
 	if (gfp == nullptr)
@@ -169,6 +174,25 @@ LameEncoder::Write(std::span<const std::byte> _src)
 						       (unsigned char *)dest,
 						       output_buffer_size);
 
+	if (bytes_out < 0)
+		throw std::runtime_error("lame encoder failed");
+
+	output = {dest, std::size_t(bytes_out)};
+}
+
+void
+LameEncoder::End()
+{
+	assert(output.empty());
+
+	/* minimum size according to LAME documentation */
+	static constexpr std::size_t output_buffer_size = 7200;
+	const auto dest = output_buffer.Get(output_buffer_size);
+
+	/* encode the remaining buffered samples (padded with
+	   silence) and return the remaining MP3 frames */
+	int bytes_out = lame_encode_flush(gfp, (unsigned char *)dest,
+					  output_buffer_size);
 	if (bytes_out < 0)
 		throw std::runtime_error("lame encoder failed");
 

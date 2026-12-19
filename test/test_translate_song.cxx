@@ -18,7 +18,6 @@
 #include "storage/Registry.hxx"
 #include "storage/StorageInterface.hxx"
 #include "storage/plugins/LocalStorage.hxx"
-#include "Mapper.hxx"
 #include "time/ChronoUtil.hxx"
 
 #include <gtest/gtest.h>
@@ -153,7 +152,7 @@ ToString(const Tag &tag)
 static std::string
 ToString(const DetachedSong &song)
 {
-	std::string result = song.GetURI();
+	std::string result{song.GetURI()};
 	result.push_back('|');
 
 	if (!IsNegative(song.GetLastModified()))

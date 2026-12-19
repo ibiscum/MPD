@@ -9,12 +9,13 @@
 #include "input/InputStream.hxx"
 #include "input/RewindInputStream.hxx"
 #include "input/plugins/CurlInputPlugin.hxx"
+#include "lib/curl/AsyncRequest.hxx"
 #include "lib/curl/HttpStatusError.hxx"
 #include "lib/curl/Init.hxx"
 #include "lib/curl/Global.hxx"
+#include "lib/curl/Setup.hxx"
 #include "lib/curl/Slist.hxx"
 #include "lib/curl/String.hxx"
-#include "lib/curl/Request.hxx"
 #include "lib/curl/Handler.hxx"
 #include "lib/curl/Escape.hxx"
 #include "lib/expat/ExpatParser.hxx"
@@ -25,6 +26,7 @@
 #include "thread/Cond.hxx"
 #include "uri/Extract.hxx"
 #include "util/ASCII.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/NumberParser.hxx"
 #include "util/SpanCast.hxx"
 #include "util/StringCompare.hxx"
@@ -37,14 +39,19 @@
 
 using std::string_view_literals::operator""sv;
 
-static constexpr std::size_t MAX_PROPFIND_RESPONSE_SIZE = 8 * 1024 * 1024;
-static constexpr std::size_t MAX_DAV_HREF_SIZE = 16 * 1024;
+static constexpr std::size_t MAX_PROPFIND_RESPONSE_SIZE = 8_MiB;
+static constexpr std::size_t MAX_DAV_HREF_SIZE = 16_KiB;
 static constexpr std::size_t MAX_DAV_DIRECTORY_ENTRIES = 65536;
 
 class CurlStorage final : public Storage {
 	const std::string base;
 
 	CurlInit curl;
+
+	/**
+	 * For MapToRelativeUTF8().
+	 */
+	mutable std::string relative_buffer;
 
 public:
 	CurlStorage(EventLoop &_loop, std::string_view _base)
@@ -76,14 +83,28 @@ CurlStorage::MapUTF8(std::string_view uri_utf8) const noexcept
 std::string_view
 CurlStorage::MapToRelativeUTF8(std::string_view uri_utf8) const noexcept
 {
-	return PathTraitsUTF8::Relative(base,
-					CurlUnescape(uri_utf8));
+	relative_buffer = CurlUnescape(uri_utf8);
+	return PathTraitsUTF8::Relative(base, relative_buffer);
 }
 
 InputStreamPtr
 CurlStorage::OpenFile(std::string_view uri_utf8, Mutex &mutex)
 {
 	return input_rewind_open(OpenCurlInputStream(MapUTF8(uri_utf8), {}, mutex));
+}
+
+/**
+ * The maximum duration of a WebDAV request.
+ */
+static constexpr std::chrono::seconds WEBDAV_TIMEOUT = std::chrono::minutes{1};
+
+static CurlEasy
+CreateWebdavCurlEasy(const char *uri)
+{
+	auto easy = CreateConfiguredCurlEasy(uri);
+	Curl::Setup(easy);
+	easy.SetTimeout(WEBDAV_TIMEOUT);
+	return easy;
 }
 
 class BlockingHttpRequest : protected CurlResponseHandler {
@@ -94,7 +115,7 @@ class BlockingHttpRequest : protected CurlResponseHandler {
 	bool done = false;
 
 protected:
-	CurlRequest request;
+	Curl::AsyncRequest request;
 
 	Mutex mutex;
 	Cond cond;
@@ -103,7 +124,7 @@ public:
 	BlockingHttpRequest(CurlGlobal &curl, const char *uri)
 		:defer_start(curl.GetEventLoop(),
 			     BIND_THIS_METHOD(OnDeferredStart)),
-		 request(curl, CreateConfiguredCurlEasy(uri), *this) {
+		 request(curl, CreateWebdavCurlEasy(uri), *this) {
 	}
 
 	void DeferStart() noexcept {
@@ -117,10 +138,6 @@ public:
 
 		if (postponed_error)
 			std::rethrow_exception(postponed_error);
-	}
-
-	CURL *GetEasy() noexcept {
-		return request.Get();
 	}
 
 protected:
@@ -282,7 +299,6 @@ public:
 				    "</a:propfind>"sv);
 	}
 
-	using BlockingHttpRequest::GetEasy;
 	using BlockingHttpRequest::DeferStart;
 	using BlockingHttpRequest::Wait;
 
@@ -498,7 +514,7 @@ class HttpListDirectoryOperation final : public PropfindOperation {
 public:
 	HttpListDirectoryOperation(CurlGlobal &curl, const char *uri)
 		:PropfindOperation(curl, uri, 1),
-		 base_path(CurlUnescape(GetEasy(), UriPathOrSlash(uri))) {}
+		 base_path(CurlUnescape(UriPathOrSlash(uri))) {}
 
 	std::unique_ptr<StorageDirectoryReader> Perform() {
 		DeferStart();
@@ -546,9 +562,9 @@ protected:
 		if (r.status != 200)
 			return;
 
-		std::string href = CurlUnescape(GetEasy(), r.href.c_str());
+		std::string href = CurlUnescape(r.href.c_str());
 		const auto name = HrefToEscapedName(href.c_str());
-		if (name.data() == nullptr)
+		if (!PathTraitsUTF8::IsValidFilename(name))
 			return;
 
 		if (n_entries >= MAX_DAV_DIRECTORY_ENTRIES)

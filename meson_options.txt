@@ -7,7 +7,6 @@ option('syslog', type: 'feature', description: 'syslog support')
 option('inotify', type: 'boolean', value: true, description: 'inotify support (for automatic database update)')
 option('io_uring', type: 'feature', description: 'Linux io_uring support using liburing')
 
-option('daemon', type: 'boolean', value: true, description: 'enable daemonization')
 option('systemd', type: 'feature', description: 'systemd support')
 
 option('systemd_system_unit_dir', type: 'string', description: 'systemd system service directory')
@@ -95,7 +94,6 @@ option('cue', type: 'boolean', value: true, description: 'CUE sheet support')
 
 option('cdio_paranoia', type: 'feature', description: 'libcdio_paranoia input plugin')
 option('curl', type: 'feature', description: 'HTTP client using CURL')
-option('mms', type: 'feature', description: 'MMS protocol support using libmms')
 option('nfs', type: 'feature', description: 'NFS protocol support using libnfs')
 
 # The "smbclient" plugin is disabled by default because libsmbclient
@@ -187,6 +185,7 @@ option('shout', type: 'feature', description: 'Shoutcast streaming support using
 option('snapcast', type: 'boolean', value: true, description: 'Snapcast output plugin')
 option('sndio', type: 'feature', description: 'sndio output plugin')
 option('solaris_output', type: 'feature', description: 'Solaris /dev/audio support')
+option('tinyalsa', type: 'feature', description: 'tinyalsa output plugin')
 
 #
 # Misc libraries
@@ -198,6 +197,7 @@ option('icu', type: 'feature', description: 'Use libicu for Unicode')
 option('iconv', type: 'feature', description: 'Use iconv() for character set conversion')
 option('nlohmann_json', type: 'feature', description: 'nlohmann_json for JSON support')
 option('pcre', type: 'feature', description: 'Enable regular expression support (using libpcre)')
+option('sodium', type: 'feature', description: 'libsodium (for Argon2id password hashes)')
 option('sqlite', type: 'feature', description: 'SQLite database support (for stickers)')
 option('zlib', type: 'feature', description: 'zlib support (for database compression)')
 

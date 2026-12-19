@@ -1,7 +1,7 @@
 project(
   'mpd',
   ['c', 'cpp'],
-  version: '0.25',
+  version: '0.26',
   meson_version: '>= 1.2',
   default_options: [
     'c_std=c11',
@@ -295,11 +295,7 @@ add_global_arguments(common_global_cppflags, language: 'cpp')
 add_project_arguments(common_cppflags, language: 'c')
 add_project_arguments(common_cppflags, language: 'cpp')
 
-enable_daemon = not is_windows and not is_android and get_option('daemon')
-conf.set('ENABLE_DAEMON', enable_daemon)
-
 conf.set('HAVE_GETPWNAM_R', compiler.has_function('getpwnam_r'))
-conf.set('HAVE_INITGROUPS', compiler.has_function('initgroups'))
 conf.set('HAVE_FNMATCH', compiler.has_function('fnmatch'))
 conf.set('HAVE_STRNDUP', compiler.has_function('strndup', prefix: '#define _GNU_SOURCE\n#include <string.h>'))
 conf.set('HAVE_STRCASESTR', compiler.has_function('strcasestr'))
@@ -327,6 +323,9 @@ inc = include_directories(
 )
 
 subdir('src/lib/fmt')
+
+libsodium = dependency('libsodium', version: '>= 1.0.16', required: get_option('sodium'))
+conf.set('HAVE_LIBSODIUM', libsodium.found())
 
 log = static_library(
   'log',
@@ -361,6 +360,7 @@ sources = [
   'src/command/OtherCommands.cxx',
   'src/command/CommandListBuilder.cxx',
   'src/config/PartitionConfig.cxx',
+  'src/config/PermissionConfig.cxx',
   'src/config/PlayerConfig.cxx',
   'src/config/ReplayGainConfig.cxx',
   'src/Idle.cxx',
@@ -397,7 +397,7 @@ sources = [
   'src/MusicChunkPtr.cxx',
   'src/Mapper.cxx',
   'src/Partition.cxx',
-  'src/Permission.cxx',
+  'src/Permissions.cxx',
   'src/player/CrossFade.cxx',
   'src/player/Thread.cxx',
   'src/player/Control.cxx',
@@ -436,6 +436,7 @@ sources = [
   'src/TagAny.cxx',
   'src/TimePrint.cxx',
   'src/mixer/Memento.cxx',
+  'src/PlaylistDirectory.cxx',
   'src/PlaylistFile.cxx',
 ]
 
@@ -452,15 +453,13 @@ if not is_android
   ]
 else
   sources += [
+    'src/android/Bridge.cxx',
     'src/android/Context.cxx',
     'src/android/AudioManager.cxx',
+    'src/android/AudioFocus.cxx',
     'src/android/Environment.cxx',
     'src/android/LogListener.cxx',
   ]
-endif
-
-if enable_daemon
-  sources += 'src/unix/Daemon.cxx'
 endif
 
 if enable_database
@@ -485,6 +484,7 @@ subdir('src/io/fs')
 subdir('src/io/uring')
 subdir('src/system')
 subdir('src/system/linux')
+subdir('src/system/windows')
 subdir('src/thread')
 subdir('src/net')
 subdir('src/memory')
@@ -517,6 +517,7 @@ subdir('src/lib/pulse')
 subdir('src/lib/sndio')
 subdir('src/lib/sqlite')
 subdir('src/lib/systemd')
+subdir('src/lib/tinyalsa')
 subdir('src/lib/upnp')
 
 subdir('src/lib/crypto')
@@ -657,6 +658,7 @@ mpd = build_target(
     fmt_dep,
     protocol_dep,
     uri_dep,
+    libsodium,
   ],
   link_args: link_args,
   build_by_default: not get_option('fuzzer'),

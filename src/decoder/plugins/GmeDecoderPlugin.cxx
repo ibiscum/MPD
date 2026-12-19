@@ -36,6 +36,12 @@ static constexpr Domain gme_domain("gme");
 static constexpr unsigned GME_SAMPLE_RATE = 44100;
 static constexpr unsigned GME_CHANNELS = 2;
 static constexpr unsigned GME_BUFFER_FRAMES = 2048;
+
+/**
+ * The maximum number of subtunes in a container; the number comes
+ * from the (untrusted) file, and some formats allow any number.
+ */
+static constexpr unsigned GME_MAX_TRACKS = 256;
 static constexpr unsigned GME_BUFFER_SAMPLES =
 	GME_BUFFER_FRAMES * GME_CHANNELS;
 
@@ -134,17 +140,8 @@ LoadGmeAndM3u(const GmeContainerPath& container) {
 
 
 static void
-gme_file_decode(DecoderClient &client, Path path_fs)
+GmeDecode(DecoderClient &client, Music_Emu *emu, unsigned track)
 {
-	const auto container = ParseContainerPath(path_fs);
-
-	Music_Emu *emu = LoadGmeAndM3u(container);
-	if(emu == nullptr) {
-		return;
-	}
-
-	AtScopeExit(emu) { gme_delete(emu); };
-
 	FmtDebug(gme_domain, "emulator type {:?}",
 		 gme_type_system(gme_type(emu)));
 
@@ -152,7 +149,7 @@ gme_file_decode(DecoderClient &client, Path path_fs)
 		gme_enable_accuracy(emu, gme_accuracy);
 
 	gme_info_t *ti;
-	const char *gme_err = gme_track_info(emu, &ti, container.track);
+	const char *gme_err = gme_track_info(emu, &ti, track);
 	if (gme_err != nullptr) {
 		LogWarning(gme_domain, gme_err);
 		return;
@@ -179,7 +176,7 @@ gme_file_decode(DecoderClient &client, Path path_fs)
 
 	client.Ready(audio_format, true, song_len);
 
-	gme_err = gme_start_track(emu, container.track);
+	gme_err = gme_start_track(emu, track);
 	if (gme_err != nullptr)
 		LogWarning(gme_domain, gme_err);
 
@@ -213,6 +210,51 @@ gme_file_decode(DecoderClient &client, Path path_fs)
 		if (gme_track_ended(emu))
 			break;
 	} while (cmd != DecoderCommand::STOP);
+}
+
+static void
+gme_file_decode(DecoderClient &client, Path path_fs)
+{
+	const auto container = ParseContainerPath(path_fs);
+
+	Music_Emu *emu = LoadGmeAndM3u(container);
+	if(emu == nullptr) {
+		return;
+	}
+
+	AtScopeExit(emu) { gme_delete(emu); };
+
+	GmeDecode(client, emu, container.track);
+}
+
+/**
+ * Load a file from memory.  Without a path, there is no "tune_xxx"
+ * suffix and no M3U file, so the caller uses the first tune.
+ */
+static Music_Emu *
+LoadGmeData(std::span<const std::byte> src) noexcept
+{
+	Music_Emu *emu;
+	const char *gme_err =
+		gme_open_data(src.data(), src.size(), &emu, GME_SAMPLE_RATE);
+	if (gme_err != nullptr) {
+		LogWarning(gme_domain, gme_err);
+		return nullptr;
+	}
+
+	return emu;
+}
+
+static void
+gme_memory_decode(DecoderClient &client, std::span<const std::byte> src)
+{
+	Music_Emu *emu = LoadGmeData(src);
+	if (emu == nullptr)
+		return;
+
+	AtScopeExit(emu) { gme_delete(emu); };
+
+	GmeDecode(client, emu, 0);
 }
 
 static void
@@ -287,6 +329,18 @@ gme_scan_file(Path path_fs, TagHandler &handler) noexcept
 	return ScanMusicEmu(emu, container.track, handler);
 }
 
+static bool
+gme_scan_memory(std::span<const std::byte> src, TagHandler &handler) noexcept
+{
+	Music_Emu *emu = LoadGmeData(src);
+	if (emu == nullptr)
+		return false;
+
+	AtScopeExit(emu) { gme_delete(emu); };
+
+	return ScanMusicEmu(emu, 0, handler);
+}
+
 static std::forward_list<DetachedSong>
 gme_container_scan(Path path_fs)
 {
@@ -304,6 +358,12 @@ gme_container_scan(Path path_fs)
 	/* if it only contains a single tune, don't treat as container */
 	if (num_songs < 2)
 		return list;
+
+	if (num_songs > GME_MAX_TRACKS) {
+		FmtWarning(gme_domain, "Too many subtunes in {:?}",
+			   path_fs);
+		return list;
+	}
 
 	const Path subtune_suffix = Path::FromFS(path_fs.GetExtension());
 
@@ -329,8 +389,13 @@ static constexpr const char *gme_suffixes[] = {
 	nullptr
 };
 
-constexpr DecoderPlugin gme_decoder_plugin =
-	DecoderPlugin("gme", gme_file_decode, gme_scan_file)
-	.WithInit(gme_plugin_init)
-	.WithContainer(gme_container_scan)
-	.WithSuffixes(gme_suffixes);
+constexpr DecoderPlugin gme_decoder_plugin{
+	.name = "gme",
+	.init = gme_plugin_init,
+	.file_decode = gme_file_decode,
+	.memory_decode = gme_memory_decode,
+	.scan_file = gme_scan_file,
+	.scan_memory = gme_scan_memory,
+	.container_scan = gme_container_scan,
+	.suffixes = gme_suffixes,
+};

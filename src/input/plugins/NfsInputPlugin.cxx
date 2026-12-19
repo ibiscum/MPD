@@ -7,18 +7,20 @@
 #include "lib/nfs/Glue.hxx"
 #include "lib/nfs/FileReader.hxx"
 #include "thread/ScopeUnlock.hxx"
+#include "net/SocketProtocolError.hxx"
+#include "util/ByteSizes.hxx"
 
 /**
  * Do not buffer more than this number of bytes.  It should be a
  * reasonable limit that doesn't make low-end machines suffer too
  * much, but doesn't cause stuttering on high-latency lines.
  */
-static const size_t NFS_MAX_BUFFERED = 512 * 1024;
+static const size_t NFS_MAX_BUFFERED = 512_KiB;
 
 /**
  * Resume the stream at this number of bytes after it has been paused.
  */
-static const size_t NFS_RESUME_AT = 384 * 1024;
+static const size_t NFS_RESUME_AT = 384_KiB;
 
 class NfsInputStream final : NfsFileReader, public AsyncInputStream {
 	uint64_t next_offset;
@@ -26,20 +28,16 @@ class NfsInputStream final : NfsFileReader, public AsyncInputStream {
 	bool reconnect_on_resume = false, reconnecting = false;
 
 public:
-	NfsInputStream(std::string_view _uri, Mutex &_mutex) noexcept
+	NfsInputStream(std::string_view _uri, Mutex &_mutex)
 		:AsyncInputStream(NfsFileReader::GetEventLoop(),
 				  _uri, _mutex,
 				  NFS_MAX_BUFFERED,
-				  NFS_RESUME_AT) {}
+				  NFS_RESUME_AT)
+	{
+		assert(!IsReady());
 
-	NfsInputStream(NfsConnection &_connection, std::string_view _path,
-		       Mutex &_mutex) noexcept
-		:NfsFileReader(_connection, _path),
-		 AsyncInputStream(NfsFileReader::GetEventLoop(),
-				  NfsFileReader::GetAbsoluteUri(),
-				  _mutex,
-				  NFS_MAX_BUFFERED,
-				  NFS_RESUME_AT) {}
+		NfsFileReader::Open(GetURI());
+	}
 
 	~NfsInputStream() override {
 		DeferClose();
@@ -48,13 +46,17 @@ public:
 	NfsInputStream(const NfsInputStream &) = delete;
 	NfsInputStream &operator=(const NfsInputStream &) = delete;
 
-	void Open() {
-		assert(!IsReady());
-
-		NfsFileReader::Open(GetURI());
-	}
-
 private:
+	/**
+	 * Close and reopen the file after the NFS connection has
+	 * failed.
+	 *
+	 * Caller holds #mutex.
+	 *
+	 * Throws on error.
+	 */
+	void Reconnect();
+
 	void DoRead();
 
 protected:
@@ -74,9 +76,10 @@ NfsInputStream::DoRead()
 {
 	assert(NfsFileReader::IsIdle());
 
-	int64_t remaining = size - next_offset;
-	if (remaining <= 0)
+	if (next_offset >= size)
 		return;
+
+	const uint64_t remaining = size - next_offset;
 
 	const size_t buffer_space = GetBufferSpace();
 	if (buffer_space == 0) {
@@ -84,16 +87,26 @@ NfsInputStream::DoRead()
 		return;
 	}
 
-	size_t nbytes = std::min<size_t>(std::min<uint64_t>(remaining, 32768),
+	size_t nbytes = std::min<size_t>(std::min<uint64_t>(remaining, 32_KiB),
 					 buffer_space);
 
 	try {
 		const ScopeUnlock unlock(mutex);
 		NfsFileReader::Read(next_offset, nbytes);
 	} catch (...) {
-		postponed_exception = std::current_exception();
-		InvokeOnAvailable();
+		PostponeError(std::current_exception());
 	}
+}
+
+inline void
+NfsInputStream::Reconnect()
+{
+	reconnecting = true;
+
+	const ScopeUnlock unlock(mutex);
+
+	NfsFileReader::Close();
+	NfsFileReader::Open(GetURI());
 }
 
 void
@@ -104,13 +117,7 @@ NfsInputStream::DoResume()
 		   "paused" - attempt to reconnect */
 
 		reconnect_on_resume = false;
-		reconnecting = true;
-
-		ScopeUnlock unlock(mutex);
-
-		NfsFileReader::Close();
-		NfsFileReader::Open(GetURI());
-
+		Reconnect();
 		return;
 	}
 
@@ -130,8 +137,19 @@ NfsInputStream::DoSeek(offset_type new_offset)
 	next_offset = offset = new_offset;
 	SeekDone();
 
-	if (!IsIdle())
-		CancelRead();
+	if (reconnecting)
+		/* the file is being reopened; OnNfsFileOpen() will
+		   start reading at the new offset */
+		return;
+
+	if (!IsIdle()) {
+		/* the NFS connection has failed (and the error has
+		   already been reported) - attempt to reconnect;
+		   OnNfsFileOpen() will start reading at the new
+		   offset */
+		Reconnect();
+		return;
+	}
 
 	DoRead();
 }
@@ -163,6 +181,12 @@ NfsInputStream::OnNfsFileRead(std::span<const std::byte> src) noexcept
 	assert(!IsBufferFull());
 	assert(IsBufferFull() == (GetBufferSpace() == 0));
 
+	if (src.empty()) [[unlikely]] {
+		/* DoRead() never reads past the reported size */
+		PostponeError(std::make_exception_ptr(SocketProtocolError{"Unexpected end of file"}));
+		return;
+	}
+
 	AppendToBuffer(src);
 
 	next_offset += src.size();
@@ -186,14 +210,11 @@ NfsInputStream::OnNfsFileError(std::exception_ptr &&e) noexcept
 		return;
 	}
 
-	postponed_exception = std::move(e);
+	/* if this was an error while reconnecting, then the reconnect
+	   has failed; the next DoSeek() will try again */
+	reconnecting = false;
 
-	if (IsSeekPending())
-		SeekDone();
-	else if (!IsReady())
-		SetReady();
-	else
-		InvokeOnAvailable();
+	PostponeError(std::move(e));
 }
 
 /*
@@ -217,9 +238,7 @@ static InputStreamPtr
 input_nfs_open(std::string_view uri,
 	       Mutex &mutex)
 {
-	auto is = std::make_unique<NfsInputStream>(uri, mutex);
-	is->Open();
-	return is;
+	return OpenNfsInputStream(uri, mutex);
 }
 
 static constexpr const char *nfs_prefixes[] = {
@@ -237,8 +256,7 @@ const InputPlugin input_plugin_nfs = {
 };
 
 InputStreamPtr
-OpenNfsInputStream(NfsConnection &connection, std::string_view path,
-		   Mutex &mutex)
+OpenNfsInputStream(std::string_view uri, Mutex &mutex)
 {
-	return std::make_unique<NfsInputStream>(connection, path, mutex);
+	return std::make_unique<NfsInputStream>(uri, mutex);
 }

@@ -2,9 +2,11 @@
 // Copyright The Music Player Daemon Project
 
 #include "ShineEncoderPlugin.hxx"
+#include "MpegSampleRate.hxx"
 #include "../EncoderAPI.hxx"
 #include "pcm/AudioFormat.hxx"
 #include "lib/fmt/RuntimeError.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/DynamicFifoBuffer.hxx"
 #include "util/SpanCast.hxx"
 
@@ -13,7 +15,7 @@ extern "C"
 #include <shine/layer3.h>
 }
 
-static constexpr size_t BUFFER_INIT_SIZE = 8192;
+static constexpr std::size_t BUFFER_INIT_SIZE = 8_KiB;
 static constexpr unsigned CHANNELS = 2;
 
 class ShineEncoder final : public Encoder {
@@ -98,6 +100,7 @@ SetupShine(shine_config_t config, AudioFormat &audio_format)
 {
 	audio_format.format = SampleFormat::S16;
 	audio_format.channels = CHANNELS;
+	audio_format.sample_rate = LimitMpegSampleRate(audio_format.sample_rate);
 
 	config.mpeg.mode = audio_format.channels == 2 ? STEREO : MONO;
 	config.wave.samplerate = audio_format.sample_rate;
@@ -177,6 +180,12 @@ ShineEncoder::Write(std::span<const std::byte> _src)
 void
 ShineEncoder::Flush()
 {
+	if (input_pos > SHINE_MAX_SAMPLES)
+		/* Write() has never been called; reset the
+		   workaround sentinel (like the destructor does), or
+		   WriteChunk() would encode uninitialized buffers */
+		input_pos = 0;
+
 	/* flush buffers and flush shine */
 	WriteChunk(true);
 

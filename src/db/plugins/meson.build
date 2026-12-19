@@ -17,6 +17,7 @@ if upnp_dep.found()
   db_plugins_sources += [
     'upnp/UpnpDatabasePlugin.cxx',
     'upnp/Tags.cxx',
+    'upnp/SearchCriteria.cxx',
     'upnp/ContentDirectoryService.cxx',
     'upnp/Directory.cxx',
     'upnp/Object.cxx',
@@ -39,6 +40,7 @@ db_plugins = static_library(
     libmpdclient_dep,
     log_dep,
     zlib_dep,
+    protocol_dep,
   ],
 )
 

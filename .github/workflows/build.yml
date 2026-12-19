@@ -17,7 +17,7 @@ on:
       - 'win32/**'
     branches:
       - master
-      - v0.24.x
+      - v0.25.x
   pull_request:
     paths-ignore:
       - 'AUTHORS'
@@ -34,7 +34,7 @@ on:
       - 'win32/**'
     branches:
       - master
-      - v0.24.x
+      - v0.25.x
 
 permissions:
   contents: read #  to fetch code (actions/checkout)
@@ -46,16 +46,16 @@ jobs:
         key: [gcc14, clang]
         include:
           - key: gcc14
-            os: ubuntu-24.04
-            cc: gcc-14
-            cxx: g++-14
-            packages: g++-14
+            os: ubuntu-26.04
+            cc: gcc
+            cxx: g++
+            packages:
             meson_options:
           - key: clang
-            os: ubuntu-24.04
-            cc: clang-19
-            cxx: clang++-19
-            packages: clang-19
+            os: ubuntu-26.04
+            cc: clang
+            cxx: clang++
+            packages:
             meson_options: --force-fallback-for=fmt,gtest
 
     runs-on: ${{ matrix.os }}
@@ -89,11 +89,14 @@ jobs:
             libadplug-dev libaudiofile-dev libsndfile1-dev libfaad-dev \
             libfluidsynth-dev libgme-dev libmikmod-dev libmodplug-dev \
             libmpcdec-dev libwavpack-dev libwildmidi-dev \
-            libsidplay2-dev libsidutils-dev libresid-builder-dev \
-            libavcodec-dev libavformat-dev \
+            libsidplayfp-dev \
+            libavcodec-dev libavformat-dev libavfilter-dev \
+            libopenmpt-dev \
+            liburing-dev \
+            genisoimage \
             libmp3lame-dev libtwolame-dev libshine-dev \
             libsamplerate0-dev libsoxr-dev \
-            libbz2-dev libcdio-paranoia-dev libiso9660-dev libmms-dev \
+            libbz2-dev libcdio-paranoia-dev libiso9660-dev \
             libzzip-dev \
             libexpat-dev \
             libasound2-dev libao-dev libjack-jackd2-dev libopenal-dev \
@@ -103,6 +106,7 @@ jobs:
             libnfs-dev \
             libupnp-dev \
             libsqlite3-dev \
+            libsodium-dev \
             libchromaprint-dev \
             libgcrypt20-dev
 
@@ -118,6 +122,11 @@ jobs:
             -Dtest=true \
             -Dsystemd=enabled \
             -Dpcre=enabled \
+            -Dsodium=enabled \
+            -Dsidplay=enabled \
+            -Dffmpeg=enabled \
+            -Dopenmpt=enabled \
+            -Dio_uring=enabled \
             --wrap-mode nofallback \
             ${{ matrix.meson_options }} \
             output/full
@@ -134,7 +143,6 @@ jobs:
             -Dbuildtype=minsize \
             -Dauto_features=disabled \
             -Dtest=true \
-            -Ddaemon=false \
             -Dinotify=false -Depoll=false -Deventfd=false \
             -Dsignalfd=false \
             -Dtcp=false \
@@ -187,6 +195,7 @@ jobs:
               libvorbis
               faad2
               sqlite
+              libsodium
               wavpack
               libmpdclient
             meson_options: --force-fallback-for=fmt,gtest
@@ -219,6 +228,7 @@ jobs:
             -Dnlohmann_json=enabled \
             -Dtest=true \
             -Dpcre=enabled \
+            -Dsodium=enabled \
             --wrap-mode nofallback \
             ${{ matrix.meson_options }} \
             output/full
@@ -235,7 +245,6 @@ jobs:
             -Dbuildtype=minsize \
             -Dauto_features=disabled \
             -Dtest=true \
-            -Ddaemon=false \
             -Dinotify=false -Depoll=false -Deventfd=false \
             -Dsignalfd=false \
             -Dtcp=false \
@@ -259,7 +268,7 @@ jobs:
   build-msys2:
     strategy:
       matrix:
-        platform: ['MINGW64', 'UCRT64']
+        platform: ['UCRT64', 'CLANG64']
     defaults:
       run:
         shell: msys2 {0}
@@ -290,6 +299,7 @@ jobs:
             libsamplerate:p
             libshout:p
             libsndfile:p
+            libsodium:p
             libsoxr:p
             libvorbis:p
             meson:p
@@ -325,6 +335,7 @@ jobs:
             -Dupnp=disabled \
             -Dwavpack=disabled \
             -Dzzip=disabled \
+            -Dsodium=enabled \
             -Dtest=true \
             "${{github.workspace}}/build"
 

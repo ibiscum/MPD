@@ -9,10 +9,9 @@
 #include "tag/Builder.hxx"
 #include "tag/ReplayGainParser.hxx"
 #include "tag/MixRampParser.hxx"
-#include "fs/NarrowPath.hxx"
-#include "fs/Path.hxx"
 #include "lib/fmt/ExceptionFormatter.hxx"
 #include "lib/fmt/RuntimeError.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/Domain.hxx"
 #include "util/ScopeExit.hxx"
 #include "Log.hxx"
@@ -59,41 +58,12 @@ mpd_mpg123_finish() noexcept
 	mpg123_exit();
 }
 
-/**
- * Opens a file with an existing #mpg123_handle.
- *
- * @param handle a handle which was created before; on error, this
- * function will not free it
- * @return true on success
- */
-static bool
-mpd_mpg123_open(mpg123_handle *handle, Path path_fs)
-{
-	auto np = NarrowPath(path_fs);
-	int error = mpg123_open(handle, np);
-	if (error != MPG123_OK) {
-		FmtWarning(mpg123_domain,
-			   "libmpg123 failed to open {}: {}",
-			   np.c_str(), mpg123_plain_strerror(error));
-		return false;
-	}
-
-	return true;
-}
-
 struct mpd_mpg123_iohandle {
 	DecoderClient *client;
 	InputStream &is;
 };
 
-static
-#if MPG123_API_VERSION >= 47
-/* this typedef was added to libmpg123 somewhere between 1.26.4 (45)
-   and 1.31.2 (47) */
-mpg123_ssize_t
-#else
-ssize_t
-#endif
+static mpg123_ssize_t
 mpd_mpg123_read(void *_iohandle, void *data, size_t size) noexcept
 {
 	auto &iohandle = *reinterpret_cast<mpd_mpg123_iohandle *>(_iohandle);
@@ -111,12 +81,33 @@ static off_t
 mpd_mpg123_lseek(void *_iohandle, off_t offset, int whence) noexcept
 {
 	auto &iohandle = *reinterpret_cast<mpd_mpg123_iohandle *>(_iohandle);
+	auto &is = iohandle.is;
 
-	if (whence != SEEK_SET)
+	switch (whence) {
+	case SEEK_SET:
+		break;
+
+	case SEEK_CUR:
+		/* libmpg123 uses this for its "readahead" check */
+		offset += is.GetOffset();
+		break;
+
+	case SEEK_END:
+		if (!is.KnownSize())
+			return -1;
+
+		offset += is.GetSize();
+		break;
+
+	default:
+		return -1;
+	}
+
+	if (offset < 0)
 		return -1;
 
 	try {
-		iohandle.is.LockSeek(offset);
+		is.LockSeek(offset);
 		return offset;
 	} catch (...) {
 		LogError(std::current_exception(), "Seek failed");
@@ -138,12 +129,12 @@ mpd_mpg123_open_stream(mpg123_handle &handle, mpd_mpg123_iohandle &iohandle)
 	if (int error = mpg123_replace_reader_handle(&handle, mpd_mpg123_read, mpd_mpg123_lseek,
 						     nullptr);
 	    error != MPG123_OK)
-		throw FmtRuntimeError("mpg123_replace_reader() failed: %s",
+		throw FmtRuntimeError("mpg123_replace_reader() failed: {}",
 				      mpg123_plain_strerror(error));
 
 	if (int error = mpg123_open_handle(&handle, &iohandle);
 	    error != MPG123_OK)
-		throw FmtRuntimeError("mpg123_open_handle() failed: %s",
+		throw FmtRuntimeError("mpg123_open_handle() failed: {}",
 				      mpg123_plain_strerror(error));
 }
 
@@ -169,16 +160,37 @@ GetAudioFormat(mpg123_handle &handle, AudioFormat &audio_format)
 		return false;
 	}
 
-	if (encoding != MPG123_ENC_SIGNED_16) {
+	SampleFormat format;
+	switch (encoding) {
+	case MPG123_ENC_SIGNED_16:
+		format = SampleFormat::S16;
+		break;
+
+	case MPG123_ENC_FLOAT_32:
+		format = SampleFormat::FLOAT;
+		break;
+
+	default:
 		/* other formats not yet implemented */
 		FmtWarning(mpg123_domain,
-			   "expected MPG123_ENC_SIGNED_16, got {}",
+			   "unsupported encoding {:#x}",
 			   encoding);
 		return false;
 	}
 
-	audio_format = CheckAudioFormat(rate, SampleFormat::S16, channels);
+	audio_format = CheckAudioFormat(rate, format, channels);
 	return true;
+}
+
+/**
+ * Request float output, which libmpg123 produces without clipping
+ * and without losing precision.
+ */
+static void
+RequestFloat(mpg123_handle &handle) noexcept
+{
+	if (mpg123_feature(MPG123_FEATURE_OUTPUT_FLOAT32))
+		mpg123_param(&handle, MPG123_ADD_FLAGS, MPG123_FORCE_FLOAT, 0);
 }
 
 #ifdef ENABLE_ID3TAG
@@ -200,9 +212,13 @@ ParseId3(mpg123_handle &handle) noexcept
 static void
 AddTagItem(TagBuilder &tag, TagType type, const mpg123_string &s) noexcept
 {
-	assert(s.p != nullptr);
 	assert(s.size >= s.fill);
-	assert(s.fill > 0);
+
+	if (s.p == nullptr || s.fill == 0)
+		/* libmpg123 leaves an empty string here if the
+		   frame was empty (e.g. a duplicate frame with zero
+		   size) */
+		return;
 
 	/* "fill" includes the closing null byte; strip it here */
 	const std::string_view all_values{s.p, s.fill - 1};
@@ -252,13 +268,19 @@ mpd_mpg123_id3v2_extras(DecoderClient &client, const mpg123_id3v2 &id3v2) noexce
 	bool found_replay_gain = false, found_mixramp = false;
 
 	for (size_t i = 0, n = id3v2.extras; i < n; ++i) {
+		const auto &extra = id3v2.extra[i];
+		if (extra.description.p == nullptr || extra.text.p == nullptr)
+			/* libmpg123 leaves an empty string here if
+			   the description or the value is empty */
+			continue;
+
 		if (ParseReplayGainTag(replay_gain,
-				       id3v2.extra[i].description.p,
-				       id3v2.extra[i].text.p))
+				       extra.description.p,
+				       extra.text.p))
 			found_replay_gain = true;
 		else if (ParseMixRampTag(mix_ramp,
-					 id3v2.extra[i].description.p,
-					 id3v2.extra[i].text.p))
+					 extra.description.p,
+					 extra.text.p))
 			found_mixramp = true;
 	}
 
@@ -339,9 +361,20 @@ Decode(DecoderClient &client, InputStream *is,
 	mpg123_param(&handle, MPG123_ADD_FLAGS, MPG123_SKIP_ID3V2, 0);
 #endif
 
+	RequestFloat(handle);
+
 	AudioFormat audio_format;
 	if (!GetAudioFormat(handle, audio_format))
 		return;
+
+	/* the audio format cannot change; let libmpg123 convert
+	   frames with a different sample rate or channel count */
+	mpg123_format_none(&handle);
+	mpg123_format(&handle, audio_format.sample_rate,
+		      audio_format.channels == 1 ? MPG123_MONO : MPG123_STEREO,
+		      audio_format.format == SampleFormat::FLOAT
+		      ? MPG123_ENC_FLOAT_32
+		      : MPG123_ENC_SIGNED_16);
 
 	/* tell MPD core we're ready */
 
@@ -373,14 +406,14 @@ Decode(DecoderClient &client, InputStream *is,
 
 		/* decode */
 
-		unsigned char buffer[8192];
+		unsigned char buffer[8_KiB];
 		size_t nbytes;
-		if (int error = mpg123_read(&handle, buffer, sizeof(buffer), &nbytes);
-		    error != MPG123_OK) {
-			if (error != MPG123_DONE)
-				FmtWarning(mpg123_domain,
-					   "mpg123_read() failed: {}",
-					   mpg123_plain_strerror(error));
+		const int error = mpg123_read(&handle, buffer, sizeof(buffer), &nbytes);
+		if (error != MPG123_OK && error != MPG123_NEW_FORMAT &&
+		    error != MPG123_DONE) {
+			FmtWarning(mpg123_domain,
+				   "mpg123_read() failed: {}",
+				   mpg123_plain_strerror(error));
 			break;
 		}
 
@@ -409,7 +442,9 @@ Decode(DecoderClient &client, InputStream *is,
 			}
 
 			cmd = DecoderCommand::NONE;
-		}
+		} else if (error == MPG123_DONE)
+			/* the last chunk was submitted */
+			break;
 	} while (cmd == DecoderCommand::NONE);
 }
 
@@ -449,28 +484,6 @@ mpd_mpg123_stream_decode(DecoderClient &client, InputStream &is)
 	Decode(client, &is, *handle, is.IsSeekable());
 }
 
-static void
-mpd_mpg123_file_decode(DecoderClient &client, Path path_fs)
-{
-	/* open the file */
-
-	int error;
-	mpg123_handle *const handle = mpg123_new(nullptr, &error);
-	if (handle == nullptr) {
-		FmtError(mpg123_domain,
-			 "mpg123_new() failed: {}",
-			 mpg123_plain_strerror(error));
-		return;
-	}
-
-	AtScopeExit(handle) { mpg123_delete(handle); };
-
-	if (!mpd_mpg123_open(handle, path_fs))
-		return;
-
-	Decode(client, nullptr, *handle, true);
-}
-
 static bool
 Scan(mpg123_handle &handle, TagHandler &handler) noexcept
 {
@@ -479,6 +492,8 @@ Scan(mpg123_handle &handle, TagHandler &handler) noexcept
 	mpg123_param(&handle, MPG123_ADD_FLAGS, MPG123_STORE_RAW_ID3, 0);
 	mpg123_param(&handle, MPG123_ADD_FLAGS, MPG123_SKIP_ID3V2, 0);
 #endif
+
+	RequestFloat(handle);
 
 	if (full_scan)
 		mpg123_scan(&handle);
@@ -532,38 +547,16 @@ mpd_mpg123_scan_stream(InputStream &is, TagHandler &handler)
 	return Scan(*handle, handler);
 }
 
-static bool
-mpd_mpg123_scan_file(Path path_fs, TagHandler &handler) noexcept
-{
-	int error;
-	mpg123_handle *const handle = mpg123_new(nullptr, &error);
-	if (handle == nullptr) {
-		FmtError(mpg123_domain,
-			 "mpg123_new() failed: {}",
-			 mpg123_plain_strerror(error));
-		return false;
-	}
-
-	AtScopeExit(handle) { mpg123_delete(handle); };
-
-	try {
-		if (!mpd_mpg123_open(handle, path_fs))
-			return false;
-	} catch (...) {
-		return false;
-	}
-
-	return Scan(*handle, handler);
-}
-
 static constexpr const char *mpg123_suffixes[] = {
 	"mp3",
 	nullptr
 };
 
-constexpr DecoderPlugin mpg123_decoder_plugin =
-	DecoderPlugin("mpg123",
-		      mpd_mpg123_stream_decode, mpd_mpg123_scan_stream,
-		      mpd_mpg123_file_decode, mpd_mpg123_scan_file)
-	.WithInit(mpd_mpg123_init, mpd_mpg123_finish)
-	.WithSuffixes(mpg123_suffixes);
+constexpr DecoderPlugin mpg123_decoder_plugin{
+	.name = "mpg123",
+	.init = mpd_mpg123_init,
+	.finish = mpd_mpg123_finish,
+	.stream_decode = mpd_mpg123_stream_decode,
+	.scan_stream = mpd_mpg123_scan_stream,
+	.suffixes = mpg123_suffixes,
+};

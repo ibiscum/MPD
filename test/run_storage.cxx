@@ -13,7 +13,7 @@
 #include "storage/FileInfo.hxx"
 #include "input/Init.hxx"
 #include "input/InputStream.hxx"
-#include "input/CondHandler.hxx"
+#include "input/WaitReady.hxx"
 #include "fs/Path.hxx"
 #include "fs/NarrowPath.hxx"
 #include "event/Thread.hxx"
@@ -23,6 +23,7 @@
 #include "io/StdioOutputStream.hxx"
 #include "time/ChronoUtil.hxx"
 #include "time/ISO8601.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/PrintException.hxx"
 #include "util/StringAPI.hxx"
 #include "util/StringBuffer.hxx"
@@ -225,20 +226,6 @@ tag_save(FILE *file, const Tag &tag)
 }
 
 static void
-WaitReady(InputStream &is, std::unique_lock<Mutex> &lock)
-{
-	CondInputStreamHandler handler;
-	is.SetHandler(&handler);
-
-	handler.cond.wait(lock, [&is]{
-		is.Update();
-		return is.IsReady();
-	});
-
-	is.Check();
-}
-
-static void
 Cat(InputStream &is, std::unique_lock<Mutex> &lock, FileDescriptor out)
 {
 	assert(is.IsReady());
@@ -256,7 +243,7 @@ Cat(InputStream &is, std::unique_lock<Mutex> &lock, FileDescriptor out)
 			tag_save(stderr, *tag);
 		}
 
-		std::byte buffer[16384];
+		std::byte buffer[16_KiB];
 		const auto nbytes = is.Read(lock, buffer);
 		if (nbytes == 0)
 			break;

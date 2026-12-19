@@ -17,6 +17,7 @@
 #include "util/Domain.hxx"
 #include "util/ScopeExit.hxx"
 #include "util/StringCompare.hxx"
+#include "Log.hxx"
 
 extern "C" {
 #include <psgplay/psgplay.h>
@@ -26,6 +27,8 @@ extern "C" {
 
 #include <fmt/format.h>
 
+#include <algorithm> // for std::min()
+
 #define SUBTUNE_PREFIX "tune_"
 
 /*
@@ -33,6 +36,14 @@ extern "C" {
  * so 16 MiB is more than enough for any SNDH file.
  */
 #define MAX_SNDH_FILE_SIZE 0x1000000
+
+/**
+ * The maximum number of subtunes in a SNDH file (the "##" tag has two
+ * digits).
+ */
+static constexpr int MAX_SNDH_TRACKS = 99;
+
+static constexpr Domain psgplay_domain("psgplay");
 
 struct PsgplayGlobal {
 	unsigned default_songlength;
@@ -153,29 +164,49 @@ psgplay_file_decode(DecoderClient &client, Path path_fs)
 	if (!duration.IsNegative())
 		psgplay_stop_at_time(pp, duration.ToDoubleS());
 
-	AtScopeExit(pp) { psgplay_free(pp); };
+	AtScopeExit(&pp) { psgplay_free(pp); };
 
 	client.Ready(audio_format, true, duration);
 
-	size_t t_frames = 0;
+	uint64_t t_frames = 0;
+
+	/* while t_frames is below this, we're seeking; skip all
+	   frames */
+	uint64_t s_frames = 0;
+
 	DecoderCommand cmd;
 
 	do {
 		enum { N = 4096 };
 		struct psgplay_stereo buffer[N];
 
-		/* psgplay_read_stereo returns the number of (stereo) frames */
-		const ssize_t n_frames = psgplay_read_stereo(pp, buffer, N);
-		if (n_frames <= 0)
-			break;
+		if (t_frames < s_frames) {
+			/* still seeking; skip, but check for new
+			   commands */
+			const std::size_t skip =
+				std::min<uint64_t>(s_frames - t_frames, N);
+			const ssize_t k_frames =
+				psgplay_read_stereo(pp, nullptr, skip);
+			if (k_frames <= 0)
+				break;
 
-		cmd = client.SubmitAudio(nullptr,
-					 std::span{buffer, (size_t)n_frames},
-					 0);
-		t_frames += n_frames;
+			t_frames += k_frames;
+			cmd = client.GetCommand();
+		} else {
+			/* psgplay_read_stereo returns the number
+			   of (stereo) frames */
+			const ssize_t n_frames = psgplay_read_stereo(pp, buffer, N);
+			if (n_frames <= 0)
+				break;
+
+			cmd = client.SubmitAudio(nullptr,
+						 std::span{buffer, (size_t)n_frames},
+						 0);
+			t_frames += n_frames;
+		}
 
 		if (cmd == DecoderCommand::SEEK) {
-			const uint64_t s_frames = client.GetSeekFrame();
+			s_frames = client.GetSeekFrame();
 
 			if (s_frames < t_frames) {
 				psgplay_free(pp);
@@ -191,19 +222,9 @@ psgplay_file_decode(DecoderClient &client, Path path_fs)
 				t_frames = 0;
 			}
 
-			if (s_frames > t_frames) {
-				const ssize_t k_frames =
-					psgplay_read_stereo(pp, nullptr,
-							    s_frames -
-							    t_frames);
-				if (k_frames <= 0)
-					break;
-				t_frames += k_frames;
-			}
-
-			if (t_frames != s_frames)
-				client.SeekError();
-
+			/* don't block the player while the emulator
+			   runs to the seek frame; the following
+			   iterations skip the frames */
 			client.CommandFinished();
 		}
 	} while (cmd != DecoderCommand::STOP);
@@ -301,6 +322,11 @@ psgplay_container_scan(Path path_fs)
 	const AllocatedArray<std::byte> tune = psgplay_read_file(path_fs);
 
 	const int n_tracks = psgplay_tracks(tune);
+	if (n_tracks > MAX_SNDH_TRACKS) {
+		FmtWarning(psgplay_domain, "Too many subtunes in {:?}",
+			   path_fs);
+		return list;
+	}
 
 	TagBuilder tag_builder;
 
@@ -325,8 +351,12 @@ static constexpr const char *psgplay_suffixes[] = {
 	nullptr
 };
 
-constexpr DecoderPlugin psgplay_decoder_plugin =
-	DecoderPlugin("psgplay", psgplay_file_decode, psgplay_scan_file)
-	.WithInit(psgplay_init, psgplay_finish)
-	.WithContainer(psgplay_container_scan)
-	.WithSuffixes(psgplay_suffixes);
+constexpr DecoderPlugin psgplay_decoder_plugin{
+	.name = "psgplay",
+	.init = psgplay_init,
+	.finish = psgplay_finish,
+	.file_decode = psgplay_file_decode,
+	.scan_file = psgplay_scan_file,
+	.container_scan = psgplay_container_scan,
+	.suffixes = psgplay_suffixes,
+};

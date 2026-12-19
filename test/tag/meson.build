@@ -14,3 +14,33 @@ test(
   ),
   protocol: 'gtest',
 )
+
+test(
+  'TestTagBuilder',
+  executable(
+    'TestTagBuilder',
+    'TestTagBuilder.cxx',
+    include_directories: inc,
+    dependencies: [
+      tag_dep,
+      fmt_dep,
+      gtest_dep,
+    ],
+  ),
+  protocol: 'gtest',
+)
+
+test(
+  'TestReplayGainParser',
+  executable(
+    'TestReplayGainParser',
+    'TestReplayGainParser.cxx',
+    include_directories: inc,
+    dependencies: [
+      tag_dep,
+      util_dep,
+      gtest_dep,
+    ],
+  ),
+  protocol: 'gtest',
+)

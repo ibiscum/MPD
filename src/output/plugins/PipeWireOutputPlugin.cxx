@@ -12,7 +12,9 @@
 #include "lib/fmt/ExceptionFormatter.hxx"
 #include "system/Error.hxx"
 #include "time/PeriodClock.hxx"
+#include "thread/Mutex.hxx"
 #include "util/BitReverse.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/Domain.hxx"
 #include "util/RingBuffer.hxx"
 #include "util/ScopeExit.hxx"
@@ -31,6 +33,7 @@
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/props.h>
 
+#include <cerrno>
 #include <cmath>
 
 #ifdef __GNUC__
@@ -51,6 +54,13 @@ class PipeWireOutput final : AudioOutput {
 
 	const char *const remote;
 	const char *const target;
+
+	/**
+	 * Protects #thread_loop from concurrent access by
+	 * Interrupt() (which may be called from any thread at any
+	 * time) while Enable()/Disable() create and destroy it.
+	 */
+	Mutex interrupt_mutex;
 
 	struct pw_thread_loop *thread_loop = nullptr;
 	struct pw_stream *stream;
@@ -123,6 +133,12 @@ class PipeWireOutput final : AudioOutput {
 	 * (negated).
 	 */
 	const bool reconnect_stream;
+
+	/**
+	 * Configuration setting "close_on_pause": destroy the stream
+	 * while paused, which releases the sink for other clients.
+	 */
+	const bool close_on_pause;
 
 	bool disconnected;
 
@@ -287,6 +303,8 @@ private:
 	void Close() noexcept override;
 
 	void Interrupt() noexcept override {
+		const std::scoped_lock protect{interrupt_mutex};
+
 		if (thread_loop == nullptr)
 			return;
 
@@ -302,6 +320,10 @@ private:
 	void Cancel() noexcept override;
 	bool Pause() noexcept override;
 
+	bool SupportsHardwarePause() const noexcept override {
+		return !close_on_pause;
+	}
+
 	void SendTag(const Tag &tag) override;
 };
 
@@ -314,7 +336,8 @@ PipeWireOutput::PipeWireOutput(const ConfigBlock &block)
 #if defined(ENABLE_DSD) && defined(SPA_AUDIO_DSD_FLAG_NONE)
 	 enable_dsd(block.GetBlockValue("dsd", false)),
 #endif
-	 reconnect_stream(block.GetBlockValue("reconnect_stream", true))
+	 reconnect_stream(block.GetBlockValue("reconnect_stream", true)),
+	 close_on_pause(block.GetBlockValue("close_on_pause", false))
 {
 	if (target != nullptr) {
 		if (StringIsEmpty(target))
@@ -368,6 +391,8 @@ PipeWireOutput::SetVolume(float _volume)
 void
 PipeWireOutput::Enable()
 {
+	const std::scoped_lock protect{interrupt_mutex};
+
 	thread_loop = pw_thread_loop_new(name, nullptr);
 	if (thread_loop == nullptr)
 		throw MakeErrno("pw_thread_loop_new() failed");
@@ -385,6 +410,8 @@ PipeWireOutput::Enable()
 void
 PipeWireOutput::Disable() noexcept
 {
+	const std::scoped_lock protect{interrupt_mutex};
+
 	pw_thread_loop_destroy(thread_loop);
 	thread_loop = nullptr;
 }
@@ -581,7 +608,10 @@ PipeWireOutput::Open(AudioFormat &audio_format)
 	interrupted = false;
 
 	/* allocate a ring buffer of 0.5 seconds */
-	ring_buffer = RingBuffer{frame_size * (audio_format.sample_rate / 2)};
+	constexpr std::size_t MAX_RING_BUFFER_SIZE = 16_MiB;
+	ring_buffer = RingBuffer{frame_size * std::clamp<std::size_t>(audio_format.sample_rate / 2,
+								      1024,
+								      MAX_RING_BUFFER_SIZE / frame_size)};
 
 	const struct spa_pod *params[1];
 
@@ -663,9 +693,24 @@ PipeWireOutput::StateChanged(enum pw_stream_state state,
 
 #if defined(ENABLE_DSD) && defined(SPA_AUDIO_DSD_FLAG_NONE)
 
+/**
+ * The maximum DSD interleave supported by Interleave().
+ */
+static constexpr std::size_t MAX_DSD_INTERLEAVE = 8;
+
 inline void
 PipeWireOutput::DsdFormatChanged(const struct spa_audio_info_dsd &dsd) noexcept
 {
+	if (dsd.interleave < 0 || dsd.interleave > int(MAX_DSD_INTERLEAVE)) {
+		/* negative values (big-endian) are not supported, and
+		   larger values would overflow the buffer in
+		   Interleave() */
+		dsd_interleave = 0;
+		pw_stream_set_error(stream, -EINVAL,
+				    "Unsupported DSD interleave");
+		return;
+	}
+
 	/* MPD uses MSB internally, which means if PipeWire asks LSB
 	   from us, we need to reverse the bits in each DSD byte */
 	dsd_reverse_bits = dsd.bitorder == SPA_PARAM_BITORDER_lsb;
@@ -721,11 +766,10 @@ Interleave(std::byte *data, std::byte *end,
 	assert(channels > 1);
 	assert(channels <= MAX_CHANNELS);
 
-	constexpr std::size_t MAX_INTERLEAVE = 8;
 	assert(interleave > 1);
-	assert(interleave <= MAX_INTERLEAVE);
+	assert(interleave <= MAX_DSD_INTERLEAVE);
 
-	std::array<std::byte, MAX_CHANNELS * MAX_INTERLEAVE> buffer;
+	std::array<std::byte, MAX_CHANNELS * MAX_DSD_INTERLEAVE> buffer;
 	std::size_t buffer_size = channels * interleave;
 
 	while (data < end) {
@@ -947,6 +991,12 @@ PipeWireOutput::Pause() noexcept
 {
 	const PipeWire::ThreadLoopLock lock(thread_loop);
 	interrupted = false;
+
+	if (close_on_pause)
+		/* returning false makes MPD close this output, which
+		   destroys the stream and releases the sink; it will
+		   be reopened when playback resumes */
+		return false;
 
 	paused = true;
 

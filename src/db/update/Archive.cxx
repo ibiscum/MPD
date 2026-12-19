@@ -10,6 +10,7 @@
 #include "protocol/Verify.hxx"
 #include "lib/fmt/PathFormatter.hxx"
 #include "fs/AllocatedPath.hxx"
+#include "fs/Limits.hxx"
 #include "storage/FileInfo.hxx"
 #include "archive/ArchiveList.hxx"
 #include "archive/ArchivePlugin.hxx"
@@ -21,6 +22,23 @@
 #include <exception>
 
 #include <string.h>
+
+/**
+ * Is this a valid path segment of an archive entry?  Rejects "..",
+ * "." and empty segments, which could escape from the archive.
+ */
+[[gnu::pure]]
+static bool
+VerifyArchiveSegment(std::string_view name) noexcept
+{
+#ifdef _WIN32
+	/* the backslash is a path separator on Windows */
+	if (name.find('\\') != name.npos)
+		return false;
+#endif
+
+	return VerifyFilenameUTF8(name);
+}
 
 static Directory *
 LockMakeChild(Directory &directory, std::string_view name) noexcept
@@ -40,10 +58,20 @@ void
 UpdateWalk::UpdateArchiveTree(ArchiveFile &archive, Directory &directory,
 			      std::string_view name) noexcept
 {
+	if (name.size() >= MPD_PATH_MAX)
+		return;
+
 	const auto [child_name, rest] = Split(name, '/');
 	if (rest.data() != nullptr) {
-		if (!VerifyRelativePathUTF8(child_name))
+		if (!VerifyArchiveSegment(child_name))
 			return;
+
+		if (GetDepth(directory) >= MAX_DIRECTORY_DEPTH) {
+			FmtError(update_domain,
+				 "Directory nesting too deep: {:?}/{:?}",
+				 directory.GetPath(), child_name);
+			return;
+		}
 
 		//add dir is not there already
 		Directory *subdir = LockMakeChild(directory, child_name);
@@ -52,7 +80,7 @@ UpdateWalk::UpdateArchiveTree(ArchiveFile &archive, Directory &directory,
 		//create directories first
 		UpdateArchiveTree(archive, *subdir, rest);
 	} else {
-		if (!VerifyRelativePathUTF8(name))
+		if (!VerifyArchiveSegment(name))
 			return;
 
 		//add file

@@ -77,7 +77,7 @@ ThreadInputStream::ThreadFunc() noexcept
 		assert(!postponed_exception);
 
 		if (IsSeeking()) {
-			const auto seek_offset_copy = offset = seek_offset;
+			const auto seek_offset_copy = seek_offset;
 			seek_offset = UNKNOWN_SIZE;
 			eof = false;
 			buffer.Clear();
@@ -87,12 +87,25 @@ ThreadInputStream::ThreadFunc() noexcept
 				ThreadSeek(seek_offset_copy);
 			} catch (...) {
 				postponed_exception = std::current_exception();
+				caller_cond.notify_one();
 				InvokeOnAvailable();
 				break;
 			}
-
-			offset = seek_offset_copy;
 		}
+
+		if (eof) {
+			/* end of a seekable stream: wait until Seek()
+			   or Stop() is called */
+			wake_cond.wait(lock);
+			continue;
+		}
+
+		if (buffer.empty())
+			/* reset head and tail so the next read can fill
+			   the whole buffer; this must not be done by
+			   Read(), because ThreadRead() writes to the
+			   buffer without holding the lock */
+			buffer.Clear();
 
 		auto w = buffer.Write();
 		if (w.empty()) {
@@ -115,13 +128,20 @@ ThreadInputStream::ThreadFunc() noexcept
 
 			if (nbytes == 0) {
 				eof = true;
-				break;
+
+				if (!IsSeekable())
+					break;
+
+				/* keep the thread running, because
+				   the client may still seek */
+				continue;
 			}
 
 			buffer.Append(nbytes);
 		}
 	}
 
+	lock.unlock();
 	Close();
 }
 
@@ -139,14 +159,22 @@ ThreadInputStream::IsAvailable() const noexcept
 {
 	assert(!thread.IsInside());
 
-	return !IsEOF() || postponed_exception;
+	/* true only if Read() would not block */
+	return postponed_exception ||
+		(!IsSeeking() && (eof || !buffer.empty()));
 }
 
 void
 ThreadInputStream::Seek([[maybe_unused]] std::unique_lock<Mutex> &lock,
 			offset_type new_offset)
 {
-	seek_offset = new_offset;
+	if (new_offset == offset)
+		return;
+
+	if (!IsSeekable())
+		throw std::runtime_error{"Not seekable"};
+
+	offset = seek_offset = new_offset;
 	wake_cond.notify_one();
 }
 
@@ -156,12 +184,6 @@ ThreadInputStream::ReadFromBuffer(std::span<std::byte> dest) noexcept
 	const size_t nbytes = buffer.MoveTo(dest);
 	if (nbytes == 0)
 		return 0;
-
-	if (buffer.empty())
-		/* when the buffer becomes empty, reset its head and
-		   tail so the next write can fill the whole buffer
-		   and not just the part after the tail */
-		buffer.Clear();
 
 	offset += (offset_type)nbytes;
 	return nbytes;

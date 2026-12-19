@@ -11,11 +11,19 @@ struct Instance;
 
 extern class Context *context;
 extern LogListener *logListener;
+extern class AudioFocus *audio_focus;
 #endif
 
 extern Instance *global_instance;
 
-#ifndef ANDROID
+#ifdef ANDROID
+
+#include <jni.h>
+
+void
+AndroidMain(JNIEnv *env);
+
+#else
 
 /**
  * A entry point for application.

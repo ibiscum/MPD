@@ -20,6 +20,8 @@
 #include "input/Error.hxx"
 #include "input/WaitReady.hxx"
 #include "uri/Extract.hxx"
+#include "uri/Util.hxx"
+#include "util/IterableSplitString.hxx"
 #include "util/StringCompare.hxx"
 #include "util/StringSplit.hxx"
 #include "Log.hxx"
@@ -31,6 +33,8 @@
 
 #include <string.h>
 #include <stdlib.h>
+
+using std::string_view_literals::operator""sv;
 
 UpdateWalk::UpdateWalk(const UpdateConfig &_config,
 		       EventLoop &_loop, DatabaseListener &_listener,
@@ -55,6 +59,10 @@ UpdateWalk::RemoveExcludedFromDirectory(Directory &directory,
 	const ScopeDatabaseLock protect;
 
 	directory.ForEachChildSafe([&](Directory &child){
+		if (child.IsMount())
+			/* mount points are always preserved */
+			return;
+
 		const auto name_fs =
 			AllocatedPath::FromUTF8(child.GetName());
 
@@ -180,6 +188,15 @@ FindAncestorLoop(Storage &storage, Directory *parent,
 	return 0;
 }
 
+unsigned
+UpdateWalk::GetDepth(const Directory &directory) noexcept
+{
+	unsigned depth = 0;
+	for (const Directory *i = directory.parent; i != nullptr; i = i->parent)
+		++depth;
+	return depth;
+}
+
 inline bool
 UpdateWalk::UpdateRegularFile(Directory &directory,
 			      const char *name,
@@ -199,11 +216,18 @@ UpdateWalk::UpdateDirectoryChild(Directory &directory,
 				 const ExcludeList &exclude_list,
 				 const char *name, const StorageFileInfo &info) noexcept
 try {
-	assert(std::strchr(name, '/') == nullptr);
+	assert(PathTraitsUTF8::IsValidFilename(name));
 
 	if (info.IsRegular()) {
 		UpdateRegularFile(directory, name, info);
 	} else if (info.IsDirectory()) {
+		if (GetDepth(directory) >= MAX_DIRECTORY_DEPTH) {
+			FmtError(update_domain,
+				 "Directory nesting too deep: {:?}/{:?}"sv,
+				 directory.GetPath(), name);
+			return;
+		}
+
 		if (FindAncestorLoop(storage, &directory,
 					info.inode, info.device))
 			return;
@@ -212,6 +236,12 @@ try {
 		{
 			const ScopeDatabaseLock protect;
 			subdir = directory.MakeChild(name);
+
+			if (subdir->IsMount())
+				/* mount points are updated with their
+				   own database, and must not be
+				   modified (or deleted) here */
+				return;
 		}
 
 		assert(&directory == subdir->parent);
@@ -262,29 +292,15 @@ UpdateWalk::SkipSymlink(const Directory *directory,
 
 		auto relative =
 			storage.MapToRelativeUTF8(target_utf8.c_str());
-		return relative.data() != nullptr
+		return relative.data() != nullptr && UriStaysInsideDepth(relative, 0)
 			? !config.follow_inside_symlinks
 			: !config.follow_outside_symlinks;
 	}
 
-	const char *p = target.c_str();
-	while (*p == '.') {
-		if (p[1] == '.' && PathTraitsFS::IsSeparator(p[2])) {
-			/* "../" moves to parent directory */
-			directory = directory->parent;
-			if (directory == nullptr) {
-				/* we have moved outside the music
-				   directory - skip this symlink
-				   if such symlinks are not allowed */
-				return !config.follow_outside_symlinks;
-			}
-			p += 3;
-		} else if (PathTraitsFS::IsSeparator(p[1]))
-			/* eliminate "./" */
-			p += 2;
-		else
-			break;
-	}
+	if (!UriStaysInsideDepth(target.c_str(), GetDepth(*directory)))
+		/* the symlink points outside the music directory -
+		   skip it if such symlinks are not allowed */
+		return !config.follow_outside_symlinks;
 
 	/* we are still in the music directory, so this symlink points
 	   to a song which is already in the database - skip according
@@ -352,6 +368,9 @@ UpdateWalk::UpdateDirectory(Directory &directory,
 
 	const char *name_utf8;
 	while (!cancel && (name_utf8 = reader->Read()) != nullptr) {
+		/* guaranteed by the StorageDirectoryReader API */
+		assert(PathTraitsUTF8::IsValidFilename(name_utf8));
+
 		if (!VerifySeenFilenameUTF8(name_utf8))
 			continue;
 
@@ -511,8 +530,13 @@ UpdateWalk::Walk(Directory &root, const char *path, bool discard) noexcept
 			return false;
 
 		if (!info.IsDirectory()) {
-			FmtError(update_domain, "Not a directory: {}",
-				 storage.MapUTF8(""));
+			/* hide username/password */
+			auto uri = storage.MapUTF8("");
+			if (auto without_auth = UriRemoveAuth(uri);
+			    !without_auth.empty())
+				uri = std::move(without_auth);
+
+			FmtError(update_domain, "Not a directory: {:?}", uri);
 			return false;
 		}
 

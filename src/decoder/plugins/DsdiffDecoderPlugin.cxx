@@ -16,6 +16,7 @@
 #include "input/InputStream.hxx"
 #include "pcm/CheckAudioFormat.hxx"
 #include "util/BitReverse.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/IntOverflow.hxx"
 #include "util/PackedBigEndian.hxx"
 #include "util/SpanCast.hxx"
@@ -61,7 +62,10 @@ struct dsdiff_native_tag {
 };
 
 struct DsdiffMetaData {
-	unsigned sample_rate, channels;
+	/* zero-initialized to have invalid values if the file does
+	   not specify it */
+	unsigned sample_rate = 0, channels = 0;
+
 	bool bitreverse;
 	offset_type chunk_size;
 
@@ -143,9 +147,10 @@ dsdiff_read_prop_snd(DecoderClient *client, InputStream &is,
 		if (header.GetSize() > prop_size)
 			return false;
 
-		offset_type chunk_end_offset = is.GetOffset()
-			+ header.GetPaddedSize();
-		if (chunk_end_offset > end_offset)
+		offset_type chunk_end_offset;
+		if (AddOverflow(is.GetOffset(), header.GetPaddedSize(),
+				chunk_end_offset) ||
+		    chunk_end_offset > end_offset)
 			return false;
 
 		if (header.id.Equals("FS  "sv)) {
@@ -385,7 +390,7 @@ dsdiff_decode_chunk(DecoderClient &client, InputStream &is,
 	const unsigned kbit_rate = channels * sample_rate / 1000;
 	const offset_type start_offset = is.GetOffset();
 
-	std::byte buffer[8192];
+	std::byte buffer[8_KiB];
 
 	const size_t sample_size = sizeof(buffer[0]);
 	const size_t frame_size = channels * sample_size;
@@ -509,8 +514,11 @@ static constexpr const char *dsdiff_mime_types[] = {
 	nullptr
 };
 
-constexpr DecoderPlugin dsdiff_decoder_plugin =
-	DecoderPlugin("dsdiff", dsdiff_stream_decode, dsdiff_scan_stream)
-	.WithInit(dsdiff_init)
-	.WithSuffixes(dsdiff_suffixes)
-	.WithMimeTypes(dsdiff_mime_types);
+constexpr DecoderPlugin dsdiff_decoder_plugin{
+	.name = "dsdiff",
+	.init = dsdiff_init,
+	.stream_decode = dsdiff_stream_decode,
+	.scan_stream = dsdiff_scan_stream,
+	.suffixes = dsdiff_suffixes,
+	.mime_types = dsdiff_mime_types,
+};

@@ -22,8 +22,12 @@
 #include "tag/ParseName.hxx"
 #include "tag/WithTagBuffer.hxx"
 #include "lib/fmt/RuntimeError.hxx"
+#include "fs/Traits.hxx"
+#include "uri/Extract.hxx"
+#include "uri/Util.hxx"
 #include "util/RecursiveMap.hxx"
 #include "util/ScopeExit.hxx"
+#include "util/StringCompare.hxx"
 #include "protocol/Ack.hxx"
 #include "event/SocketEvent.hxx"
 #include "event/IdleEvent.hxx"
@@ -32,10 +36,13 @@
 #include <mpd/client.h>
 #include <mpd/async.h>
 
+#include <algorithm> // for std::ranges::count()
 #include <cassert>
 #include <list>
 #include <string>
 #include <utility>
+
+using std::string_view_literals::operator""sv;
 
 class LibmpdclientError final : public std::runtime_error {
 	enum mpd_error code;
@@ -59,7 +66,11 @@ class AllocatedProxySong : public ProxySong {
 
 public:
 	explicit AllocatedProxySong(mpd_song *_song)
-		:ProxySong(_song), song(_song) {}
+	try :ProxySong(_song), song(_song) {
+	} catch (...) {
+		/* the destructor will not be called */
+		mpd_song_free(_song);
+	}
 
 	~AllocatedProxySong() {
 		mpd_song_free(song);
@@ -190,6 +201,9 @@ static constexpr struct {
 #if LIBMPDCLIENT_CHECK_VERSION(2,25,0)
 	{ TAG_DISCSUBTITLE, MPD_TAG_DISCSUBTITLE },
 #endif
+#if LIBMPDCLIENT_CHECK_VERSION(2,28,0)
+	{ TAG_RELEASETYPE, MPD_TAG_RELEASETYPE },
+#endif
 	{ TAG_NUM_OF_ITEM_TYPES, MPD_TAG_COUNT }
 };
 
@@ -207,12 +221,42 @@ Copy(TagBuilder &tag, TagType d_tag,
 	}
 }
 
+#if LIBMPDCLIENT_CHECK_VERSION(2,25,0)
+
+/**
+ * May this (remote-supplied) "Real-URI" be used?  It must not refer
+ * to a local file outside of the music directory.
+ *
+ * @param uri the (already validated) song URI; a relative "Real-URI"
+ * (e.g. "../Album.flac" for a CUE track) is relative to it, and may
+ * climb up one level per directory of the song URI
+ */
+[[gnu::pure]]
+static bool
+IsSafeRealUri(std::string_view uri, const char *real_uri) noexcept
+{
+	if (PathTraitsUTF8::IsAbsolute(real_uri))
+		/* this rejects Windows drive paths */
+		return false;
+
+	return UriIsRelativePathWithinDepth(real_uri,
+					    unsigned(std::ranges::count(uri, '/'))) ||
+		(UriHasScheme(real_uri) &&
+		 !StringStartsWithIgnoreCase(real_uri, "file:"sv));
+	// TODO use protocol_is_whitelisted()
+}
+
+#endif
+
 ProxySong::ProxySong(const mpd_song *song)
 	:LightSong(mpd_song_get_uri(song), tag_buffer)
 {
+	if (!UriIsCanonicalRelativePath(uri))
+		throw std::runtime_error{"Malformed song URI from remote MPD"};
+
 #if LIBMPDCLIENT_CHECK_VERSION(2,25,0)
 	const auto _real_uri = mpd_song_get_real_uri(song);
-	if (_real_uri != nullptr)
+	if (_real_uri != nullptr && IsSafeRealUri(uri, _real_uri))
 		real_uri = _real_uri;
 #endif
 
@@ -635,14 +679,33 @@ Visit(struct mpd_connection *connection, const char *uri,
       const VisitDirectory& visit_directory, const VisitSong& visit_song,
       const VisitPlaylist& visit_playlist);
 
+/**
+ * The maximum directory nesting depth for recursive visits.
+ */
+static constexpr std::size_t MAX_DIRECTORY_DEPTH = 64;
+
+/**
+ * Is #child a direct child of #parent?
+ */
+[[gnu::pure]]
+static bool
+IsDirectChild(std::string_view parent, std::string_view child) noexcept
+{
+	const std::string_view relative = PathTraitsUTF8::Relative(parent, child);
+	return PathTraitsUTF8::IsValidFilename(relative);
+}
+
 static void
-Visit(struct mpd_connection *connection,
+Visit(struct mpd_connection *connection, const char *parent_uri,
       bool recursive, const SongFilter *filter,
       const struct mpd_directory *directory,
       const VisitDirectory& visit_directory, const VisitSong& visit_song,
       const VisitPlaylist& visit_playlist)
 {
 	const char *path = mpd_directory_get_path(directory);
+
+	if (!IsDirectChild(parent_uri, path))
+		throw std::runtime_error{"Malformed directory entry from remote MPD"};
 
 	std::chrono::system_clock::time_point mtime =
 		std::chrono::system_clock::time_point::min();
@@ -653,9 +716,13 @@ Visit(struct mpd_connection *connection,
 	if (visit_directory)
 		visit_directory(LightDirectory(path, mtime));
 
-	if (recursive)
+	if (recursive) {
+		if (std::ranges::count(std::string_view{path}, '/') >= std::ptrdiff_t(MAX_DIRECTORY_DEPTH))
+			throw std::runtime_error{"Directory nesting too deep"};
+
 		Visit(connection, path, recursive, filter,
 		      visit_directory, visit_song, visit_playlist);
+	}
 }
 
 [[gnu::pure]]
@@ -751,7 +818,7 @@ Visit(struct mpd_connection *connection, const char *uri,
 			break;
 
 		case MPD_ENTITY_TYPE_DIRECTORY:
-			Visit(connection, recursive, filter,
+			Visit(connection, uri, recursive, filter,
 			      mpd_entity_get_directory(entity),
 			      visit_directory, visit_song, visit_playlist);
 			break;
@@ -798,15 +865,14 @@ try {
 		while (auto *song = mpd_recv_song(connection)) {
 			++window.start;
 
-			AllocatedProxySong song2(song);
+			try {
+				AllocatedProxySong song2(song);
 
-			if (Match(selection.filter, song2)) {
-				try {
+				if (Match(selection.filter, song2))
 					visit_song(song2);
-				} catch (...) {
-					mpd_response_finish(connection);
-					throw;
-				}
+			} catch (...) {
+				mpd_response_finish(connection);
+				throw;
 			}
 		}
 
@@ -935,7 +1001,8 @@ try {
 			continue;
 
 		size_t i = std::distance(tag_types.begin(), it);
-		if (i > position.size())
+		if (i >= position.size())
+			/* the parent group was not received */
 			continue;
 
 		if (i + 1 < position.size())
@@ -997,6 +1064,6 @@ ProxyDatabase::Update(const char *uri_utf8, bool discard)
 
 const DatabasePlugin proxy_db_plugin = {
 	"proxy",
-	DatabasePlugin::FLAG_REQUIRE_STORAGE,
+	DatabasePlugin::FLAG_REQUIRE_STORAGE|DatabasePlugin::FLAG_MAIN_THREAD_ONLY,
 	ProxyDatabase::Create,
 };

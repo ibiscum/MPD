@@ -301,11 +301,11 @@ playlist::StaleSong(PlayerControl &pc, const std::string_view uri) noexcept
 void
 playlist::MoveRange(PlayerControl &pc, RangeArg range, unsigned to)
 {
-	if (!queue.IsValidPosition(range.start) ||
-	    !queue.IsValidPosition(range.end - 1))
+	const unsigned length = GetLength();
+	if (range.IsEmpty() || range.end > length)
 		throw PlaylistError::BadRange();
 
-	if (to + range.Count() - 1 >= GetLength())
+	if (to > length - range.Count())
 		throw PlaylistError::BadRange();
 
 	if (range.start == to)
@@ -321,7 +321,7 @@ playlist::MoveRange(PlayerControl &pc, RangeArg range, unsigned to)
 		if (range.Contains(current))
 			current += to - range.start;
 		else if (unsigned(current) >= range.end &&
-			 unsigned(current) <= to)
+			 unsigned(current) < to + range.Count())
 			current -= range.Count();
 		else if (unsigned(current) >= to &&
 			 unsigned(current) < range.start)
@@ -383,11 +383,12 @@ playlist::SetSongIdRange(PlayerControl &pc, unsigned id,
 	bool was_queued = false;
 
 	if (playing) {
-		if (position == current)
+		const int order = queue.PositionToOrder(position);
+		if (order == current)
 			throw PlaylistError(PlaylistResult::DENIED,
 					    "Cannot edit the current song");
 
-		if (position == queued) {
+		if (order == queued) {
 			/* if we're manipulating the "queued" song,
 			   the decoder thread may be decoding it
 			   already; cancel that */

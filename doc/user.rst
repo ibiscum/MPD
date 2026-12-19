@@ -82,7 +82,7 @@ dependencies on Debian Trixie:
       libavcodec-dev libavformat-dev \
       libmp3lame-dev libtwolame-dev libshine-dev \
       libsamplerate0-dev libsoxr-dev \
-      libbz2-dev libcdio-paranoia-dev libiso9660-dev libmms-dev \
+      libbz2-dev libcdio-paranoia-dev libiso9660-dev \
       libzzip-dev \
       libcurl4-gnutls-dev libexpat1-dev \
       nlohmann-json3-dev \
@@ -94,6 +94,7 @@ dependencies on Debian Trixie:
       libupnp-dev \
       libavahi-client-dev \
       libsqlite3-dev \
+      libsodium-dev \
       libsystemd-dev \
       libgtest-dev \
       libicu-dev \
@@ -246,6 +247,29 @@ The Configuration File
 
 The :ref:`mpd.conf manpage <manpage_mpdconf>` contains general
 information about the :program:`MPD` configuration file.
+
+.. _config_duration:
+
+Durations
+^^^^^^^^^
+
+Settings which specify a duration take a non-negative integer,
+optionally followed by a unit suffix (without whitespace in between):
+
+- ``us``: microseconds
+- ``ms``: milliseconds
+- ``s``: seconds (the default if there is no suffix)
+- ``m`` or ``min``: minutes
+- ``h``: hours
+
+Fractional numbers are not allowed; use a smaller unit instead,
+e.g. ``1500ms`` instead of ``1.5s``.
+
+Example:
+
+.. code-block:: none
+
+    state_file_interval "5min"
 
 Configuring the music directory
 -------------------------------
@@ -530,8 +554,11 @@ The following table lists the audio_output options valid for all plugins:
    * - **replay_gain_handler software|mixer|none**
      - Specifies how :ref:`replay_gain` is applied.  The default is
        ``software``, which uses an internal software volume control.
-       ``mixer`` uses the configured (hardware) mixer control.
-       ``none`` disables replay gain on this audio output.
+       ``mixer`` uses the configured (hardware) mixer control
+       by setting its volume for each song, overwriting the
+       volume chosen by the user (see :ref:`replay_gain` for the
+       limitations of this method).  ``none`` disables replay gain
+       on this audio output.
    * - **filters "name,...**"
      - The specified configured filters are instantiated in the given
        order.  Each filter name refers to a ``filter`` block, see
@@ -686,6 +713,14 @@ prevents `Bit-perfect playback`_).  To use a hardware mixer, set
 ``replay_gain_handler`` to ``mixer`` in the ``audio_output`` section
 (see :ref:`config_audio_output` for details).
 
+With ``replay_gain_handler`` set to ``mixer``, MPD sets the mixer
+volume each time a new song starts playing, overwriting the previous
+volume.  The volume is calculated from 100% (which corresponds to a
+gain of 0 dB); positive gains cannot be applied, because the volume
+cannot exceed 100%.  The ALSA, PulseAudio, PipeWire and software
+mixers convert the gain according to their volume curve; all other
+mixers are assumed to have a linear volume scale.
+
 The ``gain`` URL fragment can be used to apply ReplayGain tags to
 Internet radios, which helps to normalize volume across different
 radios, e.g.::
@@ -824,6 +859,8 @@ By default, all clients are unauthenticated and have a full set of permissions. 
    * - **player**
      - Allows any player and queue manipulation (start/pause/stop
        playback etc.).
+   * - **output**
+     - Allows enabling, disabling and toggling outputs.
    * - **control**
      - Allows all other player and playlist manipulations.
    * - **admin**
@@ -836,6 +873,16 @@ By default, all clients are unauthenticated and have a full set of permissions. 
 with a certain IP address (which may have a subnet mask).
 
 :code:`password` allows the client to send a password to gain other permissions. This option may be specified multiple times with different passwords.
+
+Instead of the plain-text password, the configuration may contain
+an `Argon2id <https://en.wikipedia.org/wiki/Argon2>`__ hash of it
+(i.e. a string starting with ``$argon2id$``).  This requires
+:program:`MPD` to be built with `libsodium
+<https://libsodium.org/>`__ (compile-time configure option
+:code:`-Dsodium=...`).  A hash can be generated with the
+:program:`argon2` command-line tool::
+
+    echo -n "the_hashed_password" | argon2 "$(openssl rand -base64 16)" -id -e
 
 Note that the :code:`password` option is not secure: passwords are sent in clear-text over the connection, and the client cannot verify the server's identity.
 
@@ -850,6 +897,7 @@ Example:
     host_permissions "fe80::/16 read"
     password "the_password@read,add,control"
     password "the_admin_password@read,add,control,admin"
+    password "$argon2id$v=19$m=4096,t=3,p=1$NWpQMzQ4c0x2TE85YnMrZy9rcEZ3Zz09$lB9vyqsrSgUIwrth6vfpk/DMWFt9wJKIyYgBYiURlbc@read,add,control,admin"
 
 Other Settings
 --------------
@@ -898,8 +946,8 @@ The State File
      - Description
    * - **state_file PATH**
      - Specify the state file location. The parent directory must be writable by the :program:`MPD` user (+wx).
-   * - **state_file_interval SECONDS**
-     - Auto-save the state file this number of seconds after each state change. Defaults to 120 (2 minutes).
+   * - **state_file_interval DURATION**
+     - Auto-save the state file this long after each state change (see :ref:`durations <config_duration>`). Defaults to 2 minutes.
    * - **restore_paused yes|no**
      - If set to :samp:`yes`, then :program:`MPD` is put into pause mode instead of starting playback after startup. Default is :samp:`no`.
 
@@ -1075,12 +1123,8 @@ simply type::
 
  mpd
 
-This will start :program:`MPD` as a daemon process (which means it
-detaches from your terminal and continues to run in background).  To
-stop it, send ``SIGTERM`` to the process; if you have configured a
-:confval:`pid_file`, you can use the ``--kill`` option::
-
- mpd --kill
+This will start :program:`MPD` in the foreground.  To stop it, press
+:kbd:`Ctrl-C` or send ``SIGTERM`` to the process.
 
 The best way to manage :program:`MPD` processes is to use a service
 manager such as :program:`systemd`.
@@ -1364,7 +1408,7 @@ Sometimes, it is helpful to run :program:`MPD` in a terminal and follow what hap
 
 .. code-block:: none
 
-    mpd --stderr --no-daemon --verbose
+    mpd --stderr --verbose
 
 Support
 -------
@@ -1508,7 +1552,7 @@ You can extract the backtrace from a core dump, or by running :program:`MPD` in 
 
 .. code-block:: none
 
-    gdb --args mpd --stderr --no-daemon --verbose
+    gdb --args mpd --stderr --verbose
     run
 
 As soon as you have reproduced the crash, type ":command:`bt`" on the

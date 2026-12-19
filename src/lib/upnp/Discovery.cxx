@@ -6,19 +6,26 @@
 #include "Device.hxx"
 #include "Log.hxx"
 #include "Error.hxx"
+#include "lib/curl/AsyncRequest.hxx"
 #include "lib/curl/Global.hxx"
 #include "lib/curl/Handler.hxx"
 #include "lib/curl/HttpStatusError.hxx"
-#include "lib/curl/Request.hxx"
 #include "event/Call.hxx"
 #include "event/InjectEvent.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/DeleteDisposer.hxx"
 #include "util/ScopeExit.hxx"
 #include "util/SpanCast.hxx"
+#include "util/StringCompare.hxx"
 
 #include <upnptools.h>
 
+#include <algorithm>
+#include <stdexcept>
+
 #include <stdlib.h>
+
+using std::string_view_literals::operator""sv;
 
 class UPnPDeviceDirectory::ContentDirectoryDescriptor {
 public:
@@ -32,6 +39,11 @@ public:
 	ContentDirectoryDescriptor(std::chrono::steady_clock::time_point last,
 				   std::chrono::steady_clock::duration exp) noexcept
 		:expires(last + exp + std::chrono::seconds(20)) {}
+
+	void Refresh(std::chrono::steady_clock::time_point last,
+		     std::chrono::steady_clock::duration exp) noexcept {
+		expires = last + exp + std::chrono::seconds(20);
+	}
 
 	void Parse(std::string_view url, std::string_view description) {
 		device.Parse(url, description);
@@ -49,13 +61,17 @@ class UPnPDeviceDirectory::Downloader final
 	const std::string url;
 	const std::chrono::steady_clock::duration expires;
 
-	CurlRequest request;
+	Curl::AsyncRequest request;
 
 	std::string data;
 
 public:
 	Downloader(UPnPDeviceDirectory &_parent,
 		   const UpnpDiscovery &disco);
+
+	const std::string &GetId() const noexcept {
+		return id;
+	}
 
 	void Start() noexcept {
 		defer_start_event.Schedule();
@@ -79,6 +95,33 @@ private:
 	void OnError(std::exception_ptr e) noexcept override;
 };
 
+/**
+ * Device descriptions are small XML documents; this limit protects
+ * against (malicious) servers sending endless responses.
+ */
+static constexpr std::size_t MAX_DEVICE_DESCRIPTION_SIZE = 256_KiB;
+
+static constexpr std::chrono::seconds DEVICE_DESCRIPTION_TIMEOUT{30};
+
+/**
+ * Limits which protect against a flood of SSDP packets from a
+ * (malicious) LAN host.
+ */
+static constexpr std::size_t MAX_DOWNLOADS = 16;
+static constexpr std::size_t MAX_DEVICES = 256;
+static constexpr std::chrono::seconds MAX_EXPIRES = std::chrono::hours{24};
+
+/**
+ * Obtain the (clamped) "max-age" from the SSDP packet.
+ */
+[[gnu::pure]]
+static std::chrono::steady_clock::duration
+GetExpires(const UpnpDiscovery &disco) noexcept
+{
+	return std::min<std::chrono::seconds>(std::chrono::seconds(UpnpDiscovery_get_Expires(&disco)),
+					      MAX_EXPIRES);
+}
+
 UPnPDeviceDirectory::Downloader::Downloader(UPnPDeviceDirectory &_parent,
 					    const UpnpDiscovery &disco)
 	:defer_start_event(_parent.GetEventLoop(),
@@ -86,9 +129,18 @@ UPnPDeviceDirectory::Downloader::Downloader(UPnPDeviceDirectory &_parent,
 	 parent(_parent),
 	 id(UpnpDiscovery_get_DeviceID_cstr(&disco)),
 	 url(UpnpDiscovery_get_Location_cstr(&disco)),
-	 expires(std::chrono::seconds(UpnpDiscovery_get_Expires(&disco))),
+	 expires(GetExpires(disco)),
 	 request(*parent.curl, url.c_str(), *this)
 {
+	/* the URL comes from a SSDP packet which can be sent by any
+	   LAN host; don't let it make us use other protocols (e.g.
+	   "file://" or "gopher://") */
+	if (!StringStartsWithIgnoreCase(url, "http://"sv) &&
+	    !StringStartsWithIgnoreCase(url, "https://"sv))
+		throw std::runtime_error{"Unsupported UPnP device description URL"};
+
+	request.GetEasy().SetTimeout(DEVICE_DESCRIPTION_TIMEOUT);
+
 	const std::lock_guard protect{parent.mutex};
 	parent.downloaders.push_back(*this);
 }
@@ -113,6 +165,9 @@ UPnPDeviceDirectory::Downloader::OnHeaders(unsigned status,
 void
 UPnPDeviceDirectory::Downloader::OnData(std::span<const std::byte> src)
 {
+	if (data.size() + src.size() > MAX_DEVICE_DESCRIPTION_SIZE)
+		throw std::runtime_error{"UPnP device description is too large"};
+
 	data.append(ToStringView(src));
 }
 
@@ -128,6 +183,7 @@ UPnPDeviceDirectory::Downloader::OnEnd()
 		d.Parse(url, data);
 	} catch (...) {
 		LogError(std::current_exception());
+		return;
 	}
 
 	parent.LockAdd(std::move(id), std::move(d));
@@ -191,6 +247,10 @@ UPnPDeviceDirectory::LockAdd(std::string &&id, ContentDirectoryDescriptor &&d) n
 {
 	const std::lock_guard protect{mutex};
 
+	if (directories.size() >= MAX_DEVICES && !directories.contains(id))
+		/* too many devices */
+		return;
+
 	const auto i = directories.insert_or_assign(std::move(id), std::move(d)).first;
 
 	if (listener != nullptr)
@@ -210,11 +270,43 @@ UPnPDeviceDirectory::LockRemove(const std::string_view id) noexcept
 	}
 }
 
+inline bool
+UPnPDeviceDirectory::LockRefresh(const UpnpDiscovery &disco) noexcept
+{
+	const std::string_view id = UpnpDiscovery_get_DeviceID_cstr(&disco);
+
+	const std::lock_guard protect{mutex};
+
+	if (auto i = directories.find(id); i != directories.end()) {
+		/* already known: just refresh its expiry */
+		i->second.Refresh(std::chrono::steady_clock::now(),
+				  GetExpires(disco));
+		return true;
+	}
+
+	if (downloaders.size() >= MAX_DOWNLOADS)
+		/* too many downloads already; ignore this one (the
+		   device will announce itself again) */
+		return true;
+
+	/* is it being downloaded already? */
+	return std::any_of(downloaders.begin(), downloaders.end(),
+			   [id](const Downloader &d){
+				   return d.GetId() == id;
+			   });
+}
+
 inline int
 UPnPDeviceDirectory::OnAlive(const UpnpDiscovery *disco) noexcept
 {
 	if (isMSDevice(UpnpDiscovery_get_DeviceType_cstr(disco)) ||
 	    isCDService(UpnpDiscovery_get_ServiceType_cstr(disco))) {
+		if (LockRefresh(*disco))
+			/* don't download the description of a known
+			   device again (which a flood of SSDP packets
+			   could abuse) */
+			return UPNP_E_SUCCESS;
+
 		try {
 			auto *downloader = new Downloader(*this, *disco);
 			downloader->Start();
@@ -274,16 +366,26 @@ UPnPDeviceDirectory::ExpireDevices() noexcept
 	const auto now = std::chrono::steady_clock::now();
 	bool didsomething = false;
 
-	std::erase_if(directories, [now, &didsomething](const auto &i){
+	std::erase_if(directories, [this, now, &didsomething](const auto &i){
 		const auto &d = i.second;
 		bool expired = now > d.expires;
-		if (expired)
+		if (expired) {
 			didsomething = true;
+
+			if (listener != nullptr)
+				AnnounceLostUPnP(*listener, d.device);
+		}
+
 		return expired;
 	});
 
-	if (didsomething)
-		Search();
+	if (didsomething) {
+		try {
+			Search();
+		} catch (...) {
+			LogError(std::current_exception());
+		}
+	}
 }
 
 UPnPDeviceDirectory::UPnPDeviceDirectory(EventLoop &event_loop,
@@ -296,6 +398,11 @@ UPnPDeviceDirectory::UPnPDeviceDirectory(EventLoop &event_loop,
 
 UPnPDeviceDirectory::~UPnPDeviceDirectory() noexcept
 {
+	/* libupnp may still have pending callbacks with our cookie
+	   (e.g. search results); this waits for running ones and
+	   ignores later ones */
+	UnregisterUpnpCallback();
+
 	BlockingCall(GetEventLoop(), [this]() {
 		const std::lock_guard protect{mutex};
 		downloaders.clear_and_dispose(DeleteDisposer());

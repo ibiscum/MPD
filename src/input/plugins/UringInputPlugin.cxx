@@ -11,25 +11,26 @@
 #include "io/UniqueFileDescriptor.hxx"
 #include "io/uring/ReadOperation.hxx"
 #include "io/uring/Queue.hxx"
+#include "util/ByteSizes.hxx"
 
 #include <sys/stat.h>
 
 /**
  * Read at most this number of bytes in each read request.
  */
-static const size_t URING_MAX_READ = 256 * 1024;
+static const size_t URING_MAX_READ = 256_KiB;
 
 /**
  * Do not buffer more than this number of bytes.  It should be a
  * reasonable limit that doesn't make low-end machines suffer too
  * much, but doesn't cause stuttering on high-latency lines.
  */
-static const size_t URING_MAX_BUFFERED = 512 * 1024;
+static const size_t URING_MAX_BUFFERED = 512_KiB;
 
 /**
  * Resume the stream at this number of bytes after it has been paused.
  */
-static const size_t URING_RESUME_AT = 384 * 1024;
+static const size_t URING_RESUME_AT = 384_KiB;
 
 static EventLoop *uring_input_event_loop;
 static Uring::Queue *uring_input_queue;
@@ -137,8 +138,7 @@ UringInputStream::OnRead(std::unique_ptr<std::byte[]> data,
 	const std::lock_guard protect{mutex};
 
 	if (nbytes == 0) {
-		postponed_exception = std::make_exception_ptr(std::runtime_error("Premature end of file"));
-		InvokeOnAvailable();
+		PostponeError(std::make_exception_ptr(std::runtime_error{"Premature end of file"}));
 		return;
 	}
 
@@ -157,12 +157,11 @@ UringInputStream::OnReadError(int error) noexcept
 
 	const std::lock_guard protect{mutex};
 
-	postponed_exception = std::make_exception_ptr(MakeErrno(error, "Read failed"));
-	InvokeOnAvailable();
+	PostponeError(std::make_exception_ptr(MakeErrno(error, "Read failed")));
 }
 
-InputStreamPtr
-OpenUringInputStream(const char *path, Mutex &mutex)
+bool
+IsUringInputPluginAvailable() noexcept
 {
 	if (!uring_input_initialized) {
 		BlockingCall(*uring_input_event_loop, [](){
@@ -174,24 +173,39 @@ OpenUringInputStream(const char *path, Mutex &mutex)
 		});
 	}
 
-	if (uring_input_queue == nullptr)
-		return nullptr;
+	return uring_input_queue != nullptr;
+}
 
-	// TODO: use IORING_OP_OPENAT
-	auto fd = OpenReadOnly(path);
+InputStreamPtr
+OpenUringInputStream(const char *path, UniqueFileDescriptor &&fd, Mutex &mutex)
+{
+	assert(uring_input_initialized);
+	assert(uring_input_queue);
 
 	// TODO: use IORING_OP_STATX
 	struct stat st;
 	if (fstat(fd.Get(), &st) < 0)
-		throw FmtErrno("Failed to access {}", path);
+		throw FmtErrno("Failed to access {:?}", path);
 
 	if (!S_ISREG(st.st_mode))
-		throw FmtRuntimeError("Not a regular file: {}", path);
+		throw FmtRuntimeError("Not a regular file: {:?}", path);
 
 	return std::make_unique<UringInputStream>(*uring_input_event_loop,
 						  *uring_input_queue,
 						  path, std::move(fd),
 						  st.st_size, mutex);
+}
+
+InputStreamPtr
+OpenUringInputStream(const char *path, Mutex &mutex)
+{
+	assert(uring_input_initialized);
+	assert(uring_input_queue);
+
+	// TODO: use IORING_OP_OPENAT
+	auto fd = OpenReadOnly(path);
+
+	return OpenUringInputStream(path, std::move(fd), mutex);
 }
 
 void

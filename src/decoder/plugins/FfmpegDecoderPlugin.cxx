@@ -26,6 +26,7 @@
 #include "tag/MixRampParser.hxx"
 #include "input/InputStream.hxx"
 #include "pcm/CheckAudioFormat.hxx"
+#include "pcm/Features.h" // for ENABLE_DSD
 #include "util/IterableSplitString.hxx"
 #include "util/ScopeExit.hxx"
 #include "util/StringAPI.hxx"
@@ -41,6 +42,9 @@ extern "C" {
 }
 
 #include <cassert>
+#if defined(ENABLE_DSD) && LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(61, 7, 100)
+#include <vector>
+#endif
 
 #include <string.h>
 
@@ -51,26 +55,60 @@ using std::string_view_literals::operator""sv;
  */
 static AVDictionary *avformat_options = nullptr;
 
+/**
+ * libavformat interrupt callback: abort blocking I/O (e.g. a stalled
+ * network connection) when the decoder has been asked to stop.
+ */
+static int
+FfmpegInterruptCallback(void *opaque) noexcept
+{
+	const auto &client = *static_cast<const DecoderClient *>(opaque);
+	return client.IsStopRequested();
+}
+
+/**
+ * @param client if not nullptr, then libavformat's blocking I/O will
+ * be aborted when this #DecoderClient is asked to stop
+ */
 static Ffmpeg::FormatContext
 FfmpegOpenInput(AVIOContext *pb,
 		const char *filename,
-		AVInputFormat *fmt)
+		AVInputFormat *fmt,
+		DecoderClient *client)
 {
 	Ffmpeg::FormatContext context(pb);
+
+	if (client != nullptr)
+		context->interrupt_callback = {FfmpegInterruptCallback, client};
 
 	AVDictionary *options = nullptr;
 	AtScopeExit(&options) { av_dict_free(&options); };
 	av_dict_copy(&options, avformat_options, 0);
+
+	if (pb != nullptr)
+		/* the stream (e.g. a remote HLS playlist) may refer
+		   to nested resources which libavformat opens by
+		   itself; allow only network protocols, never local
+		   files */
+		av_dict_set(&options, "protocol_whitelist",
+			    "http,https,tcp,tls,crypto,httpproxy", 0);
 
 	context.OpenInput(filename, fmt, &options);
 
 	return context;
 }
 
+static std::set<std::string, std::less<>>
+ffmpeg_suffixes() noexcept;
+
 static bool
 ffmpeg_init(const ConfigBlock &block)
 {
 	FfmpegInit();
+
+	/* fill the cache now, before other threads may call
+	   ffmpeg_suffixes() concurrently */
+	ffmpeg_suffixes();
 
 	static constexpr const char *option_names[] = {
 		"probesize",
@@ -103,11 +141,21 @@ IsAudio(const AVStream &stream) noexcept
 static int
 ffmpeg_find_audio_stream(const AVFormatContext &format_context) noexcept
 {
-	for (unsigned i = 0; i < format_context.nb_streams; ++i)
-		if (IsAudio(*format_context.streams[i]))
+	int first = -1;
+
+	for (unsigned i = 0; i < format_context.nb_streams; ++i) {
+		const auto &stream = *format_context.streams[i];
+		if (!IsAudio(stream))
+			continue;
+
+		if ((stream.disposition & AV_DISPOSITION_DEFAULT) != 0)
 			return i;
 
-	return -1;
+		if (first == -1)
+			first = i;
+	}
+
+	return first;
 }
 
 [[gnu::pure]]
@@ -166,14 +214,14 @@ start_time_fallback(const AVStream &stream)
 }
 
 /**
- * Convert AVPacket::pts to a stream-relative time stamp (still in
- * AVStream::time_base units).  Returns a negative value on error.
+ * Convert a time stamp (e.g. AVPacket::pts) to a stream-relative
+ * time stamp (still in AVStream::time_base units).  Returns a
+ * negative value on error.
  */
 [[gnu::pure]]
 static int64_t
-StreamRelativePts(const AVPacket &packet, const AVStream &stream) noexcept
+StreamRelativePts(int64_t pts, const AVStream &stream) noexcept
 {
-	auto pts = packet.pts;
 	if (pts < 0 || pts == int64_t(AV_NOPTS_VALUE))
 		return -1;
 
@@ -197,23 +245,49 @@ PtsToPcmFrame(uint64_t pts, const AVStream &stream,
  * Invoke DecoderClient::SubmitAudio() with the contents of an
  * #AVFrame.
  */
+/**
+ * @param min_frame skip all data before this PCM frame number (after
+ * seeking); reset to zero once that position has been reached
+ */
 static DecoderCommand
 FfmpegSendFrame(DecoderClient &client, InputStream *is,
-		AVCodecContext &codec_context,
-		const AVFrame &frame,
-		size_t &skip_bytes,
+		AVCodecContext &codec_context, const AVStream &stream,
+		const AVFrame &frame, const AudioFormat &audio_format,
+		uint64_t &min_frame,
 		FfmpegBuffer &buffer)
 {
+	const unsigned channels = frame.ch_layout.nb_channels;
+
+	if (unsigned(frame.sample_rate) != audio_format.sample_rate ||
+	    std::size_t(channels) *
+	    av_get_bytes_per_sample(AVSampleFormat(frame.format)) != audio_format.GetFrameSize())
+		/* the decoder has changed the sample rate, the
+		   channel layout or the sample format, but we can't
+		   change the format announced to
+		   DecoderClient::Ready(); skip this frame */
+		return DecoderCommand::NONE;
+
 	auto output_buffer = Ffmpeg::InterleaveFrame(frame, buffer);
 
-	if (skip_bytes > 0) {
-		if (skip_bytes >= output_buffer.size()) {
-			skip_bytes -= output_buffer.size();
-			return DecoderCommand::NONE;
+	if (min_frame > 0) {
+		if (const auto pts = StreamRelativePts(frame.best_effort_timestamp,
+						       stream);
+		    pts >= 0) {
+			const auto cur_frame = PtsToPcmFrame(pts, stream,
+							     codec_context);
+			if (cur_frame < min_frame) {
+				const std::size_t skip_bytes =
+					audio_format.GetFrameSize() * (min_frame - cur_frame);
+				if (skip_bytes >= output_buffer.size())
+					/* this frame is completely
+					   before the seek position */
+					return DecoderCommand::NONE;
+
+				output_buffer = output_buffer.subspan(skip_bytes);
+			}
 		}
 
-		output_buffer = output_buffer.subspan(skip_bytes);
-		skip_bytes = 0;
+		min_frame = 0;
 	}
 
 	return client.SubmitAudio(is, output_buffer,
@@ -222,9 +296,9 @@ FfmpegSendFrame(DecoderClient &client, InputStream *is,
 
 static DecoderCommand
 FfmpegReceiveFrames(DecoderClient &client, InputStream *is,
-		    AVCodecContext &codec_context,
-		    AVFrame &frame,
-		    size_t &skip_bytes,
+		    AVCodecContext &codec_context, const AVStream &stream,
+		    AVFrame &frame, const AudioFormat &audio_format,
+		    uint64_t &min_frame,
 		    FfmpegBuffer &buffer,
 		    bool &eof)
 {
@@ -234,9 +308,9 @@ FfmpegReceiveFrames(DecoderClient &client, InputStream *is,
 		int err = avcodec_receive_frame(&codec_context, &frame);
 		switch (err) {
 		case 0:
-			cmd = FfmpegSendFrame(client, is, codec_context,
-					      frame, skip_bytes,
-					      buffer);
+			cmd = FfmpegSendFrame(client, is, codec_context, stream,
+					      frame, audio_format,
+					      min_frame, buffer);
 			if (cmd != DecoderCommand::NONE)
 				return cmd;
 
@@ -251,15 +325,13 @@ FfmpegReceiveFrames(DecoderClient &client, InputStream *is,
 			return DecoderCommand::NONE;
 
 		default:
-			{
-				char msg[256];
-				av_strerror(err, msg, sizeof(msg));
-				FmtWarning(ffmpeg_domain,
-					   "avcodec_send_packet() failed: {}",
-					   msg);
-			}
+			FmtWarning(ffmpeg_domain,
+				   "avcodec_receive_frame() failed: {}",
+				   FfmpegErrorString{err}.c_str());
 
-			return DecoderCommand::STOP;
+			/* skip the broken frame and continue with the
+			   next packet */
+			return DecoderCommand::NONE;
 		}
 	}
 }
@@ -269,8 +341,8 @@ FfmpegReceiveFrames(DecoderClient &client, InputStream *is,
  * API.
  *
  * @param min_frame skip all data before this PCM frame number; this
- * is used after seeking to skip data in an AVPacket until the exact
- * desired time stamp has been reached
+ * is used after seeking to skip decoded data until the exact desired
+ * time stamp has been reached
  */
 static DecoderCommand
 ffmpeg_send_packet(DecoderClient &client, InputStream *is,
@@ -278,19 +350,12 @@ ffmpeg_send_packet(DecoderClient &client, InputStream *is,
 		   AVCodecContext &codec_context,
 		   const AVStream &stream,
 		   AVFrame &frame,
-		   uint64_t min_frame, size_t pcm_frame_size,
+		   uint64_t &min_frame, const AudioFormat &audio_format,
 		   FfmpegBuffer &buffer)
 {
-	size_t skip_bytes = 0;
-
-	const auto pts = StreamRelativePts(packet, stream);
-	if (pts >= 0) {
-		if (min_frame > 0) {
-			auto cur_frame = PtsToPcmFrame(pts, stream,
-						       codec_context);
-			if (cur_frame < min_frame)
-				skip_bytes = pcm_frame_size * (min_frame - cur_frame);
-		} else
+	if (min_frame == 0) {
+		const auto pts = StreamRelativePts(packet.pts, stream);
+		if (pts >= 0)
 			client.SubmitTimestamp(FfmpegTimeToDouble(pts,
 								  stream.time_base));
 	}
@@ -307,19 +372,15 @@ ffmpeg_send_packet(DecoderClient &client, InputStream *is,
 		break;
 
 	default:
-		{
-			char msg[256];
-			av_strerror(err, msg, sizeof(msg));
-			FmtWarning(ffmpeg_domain,
-				   "avcodec_send_packet() failed: {}", msg);
-		}
-
+		FmtWarning(ffmpeg_domain,
+			   "avcodec_send_packet() failed: {}",
+			   FfmpegErrorString{err}.c_str());
 		return DecoderCommand::NONE;
 	}
 
-	auto cmd = FfmpegReceiveFrames(client, is, codec_context,
-				       frame,
-				       skip_bytes, buffer, eof);
+	auto cmd = FfmpegReceiveFrames(client, is, codec_context, stream,
+				       frame, audio_format,
+				       min_frame, buffer, eof);
 
 	if (eof)
 		cmd = DecoderCommand::STOP;
@@ -459,14 +520,67 @@ IsSeekable(const AVFormatContext &format_context) noexcept
 	return (format_context.ctx_flags & AVFMTCTX_UNSEEKABLE) == 0;
 }
 
+#if defined(ENABLE_DSD) && LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(61, 7, 100)
+[[gnu::const]]
+static constexpr bool
+SupportsRawDsd(AVCodecID codec_id) noexcept
+{
+	switch (codec_id) {
+	case AV_CODEC_ID_DSD_LSBF:
+	case AV_CODEC_ID_DSD_MSBF:
+	case AV_CODEC_ID_DSD_LSBF_PLANAR:
+	case AV_CODEC_ID_DSD_MSBF_PLANAR:
+	case AV_CODEC_ID_DST:
+	case AV_CODEC_ID_WAVPACK:
+		return true;
+
+	default:
+		return false;
+	}
+}
+
+[[gnu::pure]]
+static bool
+ShouldRequestRawDsd(const AVCodecParameters &par) noexcept
+{
+	return par.codec_type == AVMEDIA_TYPE_AUDIO &&
+		(par.format == AV_SAMPLE_FMT_DSD ||
+		 SupportsRawDsd(par.codec_id));
+}
+#endif
+
+static int
+FfmpegFindStreamInfo(AVFormatContext &format_context)
+{
+	AVDictionary **options_ptr = nullptr;
+
+#if defined(ENABLE_DSD) && LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(61, 7, 100)
+	std::vector<AVDictionary *> options(format_context.nb_streams, nullptr);
+	AtScopeExit(&options) {
+		for (auto *&dict : options)
+			av_dict_free(&dict);
+	};
+
+	for (unsigned i = 0; i < format_context.nb_streams; ++i)
+		if (ShouldRequestRawDsd(*format_context.streams[i]->codecpar))
+			av_dict_set(&options[i],
+				    "request_sample_fmt",
+				    "dsd", 0);
+
+	options_ptr = options.data();
+#endif
+
+	return avformat_find_stream_info(&format_context, options_ptr);
+}
+
 static void
 FfmpegDecode(DecoderClient &client, InputStream *input,
 	     AVFormatContext &format_context)
 {
-	const int find_result =
-		avformat_find_stream_info(&format_context, nullptr);
-	if (find_result < 0) {
-		LogError(ffmpeg_domain, "Couldn't find stream info");
+	if (const int find_result = FfmpegFindStreamInfo(format_context);
+	    find_result < 0) {
+		FmtError(ffmpeg_domain, "Couldn't find stream info: {}",
+			 FfmpegErrorString{find_result}.c_str());
 		return;
 	}
 
@@ -475,6 +589,10 @@ FfmpegDecode(DecoderClient &client, InputStream *input,
 		LogError(ffmpeg_domain, "No audio stream inside");
 		return;
 	}
+
+	for (unsigned i = 0; i < format_context.nb_streams; ++i)
+		if (i != static_cast<unsigned>(audio_stream))
+			format_context.streams[i]->discard = AVDISCARD_ALL;
 
 	AVStream &av_stream = *format_context.streams[audio_stream];
 
@@ -495,6 +613,10 @@ FfmpegDecode(DecoderClient &client, InputStream *input,
 
 	Ffmpeg::CodecContext codec_context(*codec);
 	codec_context.FillFromParameters(*av_stream.codecpar);
+#if defined(ENABLE_DSD) && LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(61, 7, 100)
+	if (ShouldRequestRawDsd(codec_params))
+		codec_context->request_sample_fmt = AV_SAMPLE_FMT_DSD;
+#endif
 	codec_context.Open(*codec, nullptr);
 
 	const SampleFormat sample_format =
@@ -504,11 +626,7 @@ FfmpegDecode(DecoderClient &client, InputStream *input,
 		return;
 	}
 
-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 25, 100)
 	const unsigned channels = codec_context->ch_layout.nb_channels;
-#else
-	const unsigned channels = codec_context->channels;
-#endif
 
 	const auto audio_format = CheckAudioFormat(codec_context->sample_rate,
 						   sample_format,
@@ -535,8 +653,17 @@ FfmpegDecode(DecoderClient &client, InputStream *input,
 	DecoderCommand cmd = client.GetCommand();
 	while (cmd != DecoderCommand::STOP) {
 		if (cmd == DecoderCommand::SEEK) {
+			/* with AVSEEK_FLAG_ANY, some demuxers
+			   (e.g. Matroska) seek to the first packet
+			   after the seek time stamp despite
+			   AVSEEK_FLAG_BACKWARD; seek a bit earlier, the
+			   rest is skipped (see "min_frame") */
+			static constexpr SongTime margin = SongTime::FromS(1U);
+			const auto seek_time = client.GetSeekTime();
 			int64_t where =
-				ToFfmpegTime(client.GetSeekTime(),
+				ToFfmpegTime(seek_time > margin
+					     ? seek_time - margin
+					     : SongTime::zero(),
 					     av_stream.time_base) +
 				start_time_fallback(av_stream);
 
@@ -555,9 +682,20 @@ FfmpegDecode(DecoderClient &client, InputStream *input,
 		}
 
 		AVPacket packet;
-		if (av_read_frame(&format_context, &packet) < 0)
-			/* end of file */
+		if (av_read_frame(&format_context, &packet) < 0) {
+			/* end of file: flush the decoder, which may
+			   still have buffered frames */
+			if (avcodec_send_packet(&*codec_context, nullptr) == 0) {
+				bool eof = false;
+				FfmpegReceiveFrames(client, input, *codec_context,
+						    av_stream, *frame,
+						    audio_format,
+						    min_frame, interleaved_buffer,
+						    eof);
+			}
+
 			break;
+		}
 
 		AtScopeExit(&packet) {
 			av_packet_unref(&packet);
@@ -571,9 +709,8 @@ FfmpegDecode(DecoderClient &client, InputStream *input,
 						 *codec_context,
 						 av_stream,
 						 *frame,
-						 min_frame, audio_format.GetFrameSize(),
+						 min_frame, audio_format,
 						 interleaved_buffer);
-			min_frame = 0;
 		} else
 			cmd = client.GetCommand();
 	}
@@ -589,7 +726,7 @@ ffmpeg_decode(DecoderClient &client, InputStream &input)
 	}
 
 	auto format_context =
-		FfmpegOpenInput(stream.io, input.GetURI(), nullptr);
+		FfmpegOpenInput(stream.io, input.GetURI(), nullptr, &client);
 
 	const auto *input_format = format_context->iformat;
 	if (input_format->long_name == nullptr)
@@ -605,9 +742,8 @@ ffmpeg_decode(DecoderClient &client, InputStream &input)
 static bool
 FfmpegScanStream(AVFormatContext &format_context, TagHandler &handler)
 {
-	const int find_result =
-		avformat_find_stream_info(&format_context, nullptr);
-	if (find_result < 0)
+	if (const int find_result = FfmpegFindStreamInfo(format_context);
+	    find_result < 0)
 		return false;
 
 	const int audio_stream = ffmpeg_find_audio_stream(format_context);
@@ -624,11 +760,7 @@ FfmpegScanStream(AVFormatContext &format_context, TagHandler &handler)
 
 	const auto &codec_params = *stream.codecpar;
 
-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 25, 100)
 	const unsigned channels = codec_params.ch_layout.nb_channels;
-#else
-	const unsigned channels = codec_params.channels;
-#endif
 
 	try {
 		handler.OnAudioFormat(CheckAudioFormat(codec_params.sample_rate,
@@ -656,7 +788,7 @@ ffmpeg_scan_stream(InputStream &is, TagHandler &handler)
 	if (!stream.Open())
 		return false;
 
-	auto f = FfmpegOpenInput(stream.io, is.GetURI(), nullptr);
+	auto f = FfmpegOpenInput(stream.io, is.GetURI(), nullptr, nullptr);
 	return FfmpegScanStream(*f, handler);
 }
 
@@ -664,7 +796,7 @@ static void
 ffmpeg_uri_decode(DecoderClient &client, const char *uri)
 {
 	auto format_context =
-		FfmpegOpenInput(nullptr, uri, nullptr);
+		FfmpegOpenInput(nullptr, uri, nullptr, &client);
 
 	const auto *input_format = format_context->iformat;
 	if (input_format->long_name == nullptr)
@@ -845,9 +977,14 @@ static constexpr const char *ffmpeg_mime_types[] = {
 	nullptr
 };
 
-constexpr DecoderPlugin ffmpeg_decoder_plugin =
-	DecoderPlugin("ffmpeg", ffmpeg_decode, ffmpeg_scan_stream)
-	.WithInit(ffmpeg_init, ffmpeg_finish)
-	.WithProtocols(ffmpeg_protocols, ffmpeg_uri_decode)
-	.WithSuffixes(ffmpeg_suffixes)
-	.WithMimeTypes(ffmpeg_mime_types);
+constexpr DecoderPlugin ffmpeg_decoder_plugin{
+	.name = "ffmpeg",
+	.init = ffmpeg_init,
+	.finish = ffmpeg_finish,
+	.suffixes_function = ffmpeg_suffixes,
+	.protocols = ffmpeg_protocols,
+	.uri_decode = ffmpeg_uri_decode,
+	.stream_decode = ffmpeg_decode,
+	.scan_stream = ffmpeg_scan_stream,
+	.mime_types = ffmpeg_mime_types,
+};

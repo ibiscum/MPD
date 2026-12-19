@@ -2,11 +2,12 @@
 // Copyright The Music Player Daemon Project
 
 #include "CurlInputPlugin.hxx"
+#include "lib/curl/AsyncRequest.hxx"
 #include "lib/curl/HttpStatusError.hxx"
 #include "lib/curl/Global.hxx"
 #include "lib/curl/Init.hxx"
-#include "lib/curl/Request.hxx"
 #include "lib/curl/Handler.hxx"
+#include "lib/curl/Setup.hxx"
 #include "lib/curl/Slist.hxx"
 #include "../MaybeBufferedInputStream.hxx"
 #include "../AsyncInputStream.hxx"
@@ -20,6 +21,7 @@
 #include "thread/ScopeUnlock.hxx"
 #include "event/Call.hxx"
 #include "event/Loop.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/CNumberParser.hxx"
 #include "util/Domain.hxx"
 #include "util/StringCompare.hxx"
@@ -50,19 +52,19 @@ using std::string_view_literals::operator""sv;
  * reasonable limit that doesn't make low-end machines suffer too
  * much, but doesn't cause stuttering on high-latency lines.
  */
-static const size_t CURL_MAX_BUFFERED = 512 * 1024;
+static const size_t CURL_MAX_BUFFERED = 512_KiB;
 
 /**
  * Resume the stream at this number of bytes after it has been paused.
  */
-static const size_t CURL_RESUME_AT = 384 * 1024;
+static const size_t CURL_RESUME_AT = 384_KiB;
 
 class CurlInputStream final : public AsyncInputStream, CurlResponseHandler {
 	/* some buffers which were passed to libcurl, which we have
 	   to free */
 	CurlSlist request_headers;
 
-	CurlRequest *request = nullptr;
+	Curl::AsyncRequest *request = nullptr;
 
 	/** parser for icy-metadata */
 	std::shared_ptr<IcyMetaDataParser> icy;
@@ -85,7 +87,7 @@ public:
 
 private:
 	/**
-	 * Create and initialize a new #CurlRequest instance.  After
+	 * Create and initialize a new #Curl::AsyncRequest instance.  After
 	 * this, you may add more request headers and set options.  To
 	 * actually start the request, call StartRequest().
 	 */
@@ -261,7 +263,6 @@ CurlInputStream::OnHeaders(unsigned status,
 			   Curl::Headers &&headers)
 {
 	assert(GetEventLoop().IsInside());
-	assert(!postponed_exception);
 	assert(!icy || !icy->IsDefined());
 
 	if (status < 200 || status >= 300)
@@ -362,16 +363,7 @@ void
 CurlInputStream::OnError(std::exception_ptr e) noexcept
 {
 	const std::lock_guard protect{mutex};
-	postponed_exception = std::move(e);
-
-	if (IsSeekPending())
-		SeekDone();
-	else if (!IsReady())
-		SetReady();
-	else
-		InvokeOnAvailable();
-
-	AsyncInputStream::SetClosed();
+	PostponeError(std::move(e));
 }
 
 /*
@@ -400,21 +392,16 @@ input_curl_init(EventLoop &event_loop, const ConfigBlock &block)
 	proxy_user = block.GetBlockValue("proxy_user");
 	proxy_password = block.GetBlockValue("proxy_password");
 
-#ifdef ANDROID
-	// TODO: figure out how to use Android's CA certificates and re-enable verify
-	constexpr bool default_verify = false;
-#else
 	constexpr bool default_verify = true;
-#endif
 	cacert = block.GetBlockValue("cacert");
 	verify_peer = block.GetBlockValue("verify_peer", default_verify);
 	verify_host = block.GetBlockValue("verify_host", default_verify);
 
-	constexpr std::chrono::seconds default_connection_timeout{10};
+	constexpr std::chrono::seconds default_connect_timeout{10};
 	connect_timeout = std::chrono::duration_cast<std::chrono::duration<long>>(
 		block.GetDuration("connect_timeout",
 				  std::chrono::seconds{1},
-				  default_connection_timeout));
+				  default_connect_timeout));
 
 	verbose = block.GetBlockValue("verbose", verbose);
 
@@ -489,6 +476,7 @@ CurlEasy
 CreateConfiguredCurlEasy(const char *url)
 {
 	CurlEasy easy{url};
+	Curl::Setup(easy);
 
 	/* increase CURL's receive buffer size from 16 kB to 512 kB
 	   (the maximum until CURL 7.88.0) to reduce system call
@@ -555,9 +543,9 @@ CreateEasy(const char *url, struct curl_slist *headers)
 void
 CurlInputStream::InitEasy()
 {
-	request = new CurlRequest(**curl_init,
-				  CreateEasy(GetURI(), request_headers.Get()),
-				  *this);
+	request = new Curl::AsyncRequest(**curl_init,
+					 CreateEasy(GetURI(), request_headers.Get()),
+					 *this);
 }
 
 void

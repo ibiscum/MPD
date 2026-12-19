@@ -6,7 +6,9 @@
 #include "OutputStream.hxx"
 #include "fs/AllocatedPath.hxx"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include "system/windows/FileHandle.hxx"
+#else 
 #include "FileDescriptor.hxx"
 #endif
 
@@ -16,7 +18,6 @@
 #ifdef _WIN32
 #include <fileapi.h>
 #include <windef.h> // for HWND (needed by winbase.h)
-#include <handleapi.h> // for INVALID_HANDLE_VALUE
 #include <winbase.h> // for FILE_END
 #endif
 
@@ -53,7 +54,7 @@ class FileOutputStream final : public OutputStream {
 #endif
 
 #ifdef _WIN32
-	HANDLE handle = INVALID_HANDLE_VALUE;
+	FileHandle handle = FileHandle::Undefined();
 #else
 	FileDescriptor fd = FileDescriptor::Undefined();
 #endif
@@ -95,15 +96,48 @@ public:
 		APPEND_OR_CREATE,
 	};
 
+	/**
+	 * Who will be granted access to this file?
+	 *
+	 * This is only used when a new file is created; it will be
+	 * ignored when appending to an existing file
+	 * (#APPEND_EXISTING, #APPEND_OR_CREATE) or when rewriting an
+	 * existing file (#CREATE_VISIBLE).
+	 *
+	 * As an animplementation detail, this will be casted to
+	 * #mode_t, i.e. the integer values are POSIX mode bits.
+	 */
+	enum class Access {
+		/**
+		 * Default access, i.e. depends on the process's
+		 * umask.
+		 */
+		DEFAULT = 0666,
+
+		/**
+		 * A private file only accessible by the current user.
+		 */
+		PRIVATE = 0600,
+	};
+
 private:
-	Mode mode;
+	const Mode mode;
 
 public:
-	explicit FileOutputStream(Path _path, Mode _mode=Mode::CREATE);
+	explicit FileOutputStream(Path _path, Mode _mode=Mode::CREATE,
+				  Access access=Access::DEFAULT);
+
+	FileOutputStream(Path _path, Access access)
+		:FileOutputStream(_path, Mode::CREATE, access) {}
 
 #ifdef __linux__
 	FileOutputStream(FileDescriptor _directory_fd, Path _path,
-			 Mode _mode=Mode::CREATE);
+			 Mode _mode=Mode::CREATE,
+			 Access access=Access::DEFAULT);
+
+	FileOutputStream(FileDescriptor _directory_fd, Path _path,
+			 Access access)
+		:FileOutputStream(_directory_fd, _path, Mode::CREATE, access) {}
 #endif
 
 	~FileOutputStream() noexcept {
@@ -155,16 +189,15 @@ public:
 	void Cancel() noexcept;
 
 private:
-	void OpenCreate(bool visible);
-	void OpenAppend(bool create);
-	void Open();
+	void OpenCreate(Access access, bool visible);
+	void OpenAppend(Access access, bool create);
+	void Open(Access access);
 
 	bool Close() noexcept {
 		assert(IsDefined());
 
 #ifdef _WIN32
-		CloseHandle(handle);
-		handle = INVALID_HANDLE_VALUE;
+		handle.Close();
 		return true;
 #else
 		return fd.Close();
@@ -173,14 +206,14 @@ private:
 
 #ifdef _WIN32
 	bool SeekEOF() noexcept {
-		return SetFilePointer(handle, 0, nullptr,
+		return SetFilePointer(handle.Get(), 0, nullptr,
 				      FILE_END) != 0xffffffff;
 	}
 #endif
 
 	bool IsDefined() const noexcept {
 #ifdef _WIN32
-		return handle != INVALID_HANDLE_VALUE;
+		return handle.IsDefined();
 #else
 		return fd.IsDefined();
 #endif

@@ -83,20 +83,11 @@ wildmidi_output(DecoderClient &client, midi *wm)
 }
 
 static void
-wildmidi_file_decode(DecoderClient &client, Path path_fs)
+WildmidiDecode(DecoderClient &client, midi *wm)
 {
-	midi *wm;
-	const struct _WM_Info *info;
-
-	wm = WildMidi_Open(NarrowPath(path_fs));
-	if (wm == nullptr)
+	const struct _WM_Info *info = WildMidi_GetInfo(wm);
+	if (info == nullptr)
 		return;
-
-	info = WildMidi_GetInfo(wm);
-	if (info == nullptr) {
-		WildMidi_Close(wm);
-		return;
-	}
 
 	const auto duration =
 		SongTime::FromScale<uint64_t>(info->approx_total_samples,
@@ -121,8 +112,55 @@ wildmidi_file_decode(DecoderClient &client, Path path_fs)
 		}
 
 	} while (cmd == DecoderCommand::NONE);
+}
 
-	WildMidi_Close(wm);
+static void
+wildmidi_file_decode(DecoderClient &client, Path path_fs)
+{
+	midi *wm = WildMidi_Open(NarrowPath(path_fs));
+	if (wm == nullptr)
+		return;
+
+	AtScopeExit(wm) { WildMidi_Close(wm); };
+
+	WildmidiDecode(client, wm);
+}
+
+static midi *
+WildmidiOpenBuffer(std::span<const std::byte> src) noexcept
+{
+	/* const_cast for libwildmidi < 0.4 */
+	return WildMidi_OpenBuffer(const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(src.data())),
+				   src.size());
+}
+
+static void
+wildmidi_memory_decode(DecoderClient &client, std::span<const std::byte> src)
+{
+	midi *wm = WildmidiOpenBuffer(src);
+	if (wm == nullptr)
+		return;
+
+	AtScopeExit(wm) { WildMidi_Close(wm); };
+
+	WildmidiDecode(client, wm);
+}
+
+static bool
+WildmidiScan(midi *wm, TagHandler &handler) noexcept
+{
+	const struct _WM_Info *info = WildMidi_GetInfo(wm);
+	if (info == nullptr)
+		return false;
+
+	handler.OnAudioFormat(wildmidi_audio_format);
+
+	const auto duration =
+		SongTime::FromScale<uint64_t>(info->approx_total_samples,
+					      wildmidi_audio_format.sample_rate);
+	handler.OnDuration(duration);
+
+	return true;
 }
 
 static bool
@@ -132,22 +170,21 @@ wildmidi_scan_file(Path path_fs, TagHandler &handler) noexcept
 	if (wm == nullptr)
 		return false;
 
-	const struct _WM_Info *info = WildMidi_GetInfo(wm);
-	if (info == nullptr) {
-		WildMidi_Close(wm);
+	AtScopeExit(wm) { WildMidi_Close(wm); };
+
+	return WildmidiScan(wm, handler);
+}
+
+static bool
+wildmidi_scan_memory(std::span<const std::byte> src, TagHandler &handler) noexcept
+{
+	midi *wm = WildmidiOpenBuffer(src);
+	if (wm == nullptr)
 		return false;
-	}
 
-	handler.OnAudioFormat(wildmidi_audio_format);
+	AtScopeExit(wm) { WildMidi_Close(wm); };
 
-	const auto duration =
-		SongTime::FromScale<uint64_t>(info->approx_total_samples,
-					      wildmidi_audio_format.sample_rate);
-	handler.OnDuration(duration);
-
-	WildMidi_Close(wm);
-
-	return true;
+	return WildmidiScan(wm, handler);
 }
 
 static constexpr const char *wildmidi_suffixes[] = {
@@ -155,7 +192,13 @@ static constexpr const char *wildmidi_suffixes[] = {
 	nullptr
 };
 
-constexpr DecoderPlugin wildmidi_decoder_plugin =
-	DecoderPlugin("wildmidi", wildmidi_file_decode, wildmidi_scan_file)
-	.WithInit(wildmidi_init, wildmidi_finish)
-	.WithSuffixes(wildmidi_suffixes);
+constexpr DecoderPlugin wildmidi_decoder_plugin{
+	.name = "wildmidi",
+	.init = wildmidi_init,
+	.finish = wildmidi_finish,
+	.file_decode = wildmidi_file_decode,
+	.memory_decode = wildmidi_memory_decode,
+	.scan_file = wildmidi_scan_file,
+	.scan_memory = wildmidi_scan_memory,
+	.suffixes = wildmidi_suffixes,
+};

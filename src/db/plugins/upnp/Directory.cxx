@@ -6,6 +6,8 @@
 #include "Tags.hxx"
 #include "tag/Builder.hxx"
 #include "tag/Table.hxx"
+#include "protocol/FixString.hxx"
+#include "util/AllocatedArray.hxx" // for the FixTagString() return value
 #include "util/CNumberParser.hxx"
 
 #include <algorithm>
@@ -57,12 +59,19 @@ ParseDuration(const char *duration) noexcept
  * Transform titles to turn '/' into '_' to make them acceptable path
  * elements. There is a very slight risk of collision in doing
  * this. Twonky returns directory names (titles) like 'Artist/Album'.
+ *
+ * Control characters (e.g. newlines) are replaced with spaces,
+ * because they would break the MPD protocol.
  */
 [[gnu::pure]]
 static std::string &&
 TitleToPathSegment(std::string &&s) noexcept
 {
 	std::replace(s.begin(), s.end(), '/', '_');
+
+	if (const auto fixed = FixStringUTF8(s); fixed != nullptr)
+		s.assign(fixed.data(), fixed.size());
+
 	return std::move(s);
 }
 
@@ -118,6 +127,7 @@ protected:
 		case 'c':
 			if (!strcmp(name, "container")) {
 				object.Clear();
+				tag.Clear();
 				object.type = UPnPDirObject::Type::CONTAINER;
 
 				const char *id = GetAttribute(attrs, "id");
@@ -133,6 +143,7 @@ protected:
 		case 'i':
 			if (!strcmp(name, "item")) {
 				object.Clear();
+				tag.Clear();
 				object.type = UPnPDirObject::Type::ITEM;
 
 				const char *id = GetAttribute(attrs, "id");
@@ -146,7 +157,9 @@ protected:
 			break;
 
 		case 'r':
-			if (!strcmp(name, "res")) {
+			/* use only the first <res>, which is the primary
+			   resource; others are often transcoded variants */
+			if (!strcmp(name, "res") && object.url.empty()) {
 				// <res protocolInfo="http-get:*:audio/mpeg:*" size="5171496"
 				// bitrate="24576" duration="00:03:35" sampleFrequency="44100"
 				// nrAudioChannels="2">
@@ -182,6 +195,11 @@ protected:
 			return;
 		}
 
+		if (state == CLASS) {
+			object.item_class = ParseItemClass(value);
+			value = {};
+		}
+
 		if ((!strcmp(name, "container") || !strcmp(name, "item")) &&
 		    object.Check()) {
 			tag.Commit(object.tag);
@@ -205,11 +223,11 @@ protected:
 			break;
 
 		case RES:
-			object.url.assign(s);
+			object.url.append(s);
 			break;
 
 		case CLASS:
-			object.item_class = ParseItemClass(s);
+			value.append(s);
 			break;
 		}
 	}

@@ -64,7 +64,7 @@ if xiph_dep.found()
   decoder_plugins_sources += 'OggCodec.cxx'
 endif
 
-fluidsynth_dep = dependency('fluidsynth', version: '>= 1.1', required: get_option('fluidsynth'))
+fluidsynth_dep = dependency('fluidsynth', version: '>= 2', required: get_option('fluidsynth'))
 decoder_features.set('ENABLE_FLUIDSYNTH', fluidsynth_dep.found())
 if fluidsynth_dep.found()
   decoder_plugins_sources += 'FluidsynthDecoderPlugin.cxx'
@@ -101,7 +101,7 @@ if libmad_dep.found()
   decoder_plugins_dependencies += libid3tag_dep
 endif
 
-libmikmod_dep = dependency('libmikmod', version: '>= 3.2', required: get_option('mikmod'))
+libmikmod_dep = dependency('libmikmod', version: '>= 3.3.3', required: get_option('mikmod'))
 decoder_features.set('ENABLE_LIBMIKMOD', libmikmod_dep.found())
 if libmikmod_dep.found()
   decoder_plugins_sources += 'MikmodDecoderPlugin.cxx'
@@ -112,16 +112,14 @@ decoder_features.set('ENABLE_MODPLUG', libmodplug_dep.found())
 if libmodplug_dep.found()
   decoder_plugins_sources += [
     'ModplugDecoderPlugin.cxx',
-    'ModCommon.cxx'
   ]
 endif
 
-libopenmpt_dep = dependency('libopenmpt', required: get_option('openmpt'))
+libopenmpt_dep = dependency('libopenmpt', version: '>= 0.5', required: get_option('openmpt'))
 decoder_features.set('ENABLE_OPENMPT', libopenmpt_dep.found())
 if libopenmpt_dep.found()
   decoder_plugins_sources += [
     'OpenmptDecoderPlugin.cxx',
-    'ModCommon.cxx'
   ]
 endif
 
@@ -131,7 +129,7 @@ if libmpcdec_dep.found()
   decoder_plugins_sources += 'MpcdecDecoderPlugin.cxx'
 endif
 
-libmpg123_dep = dependency('libmpg123', required: get_option('mpg123'))
+libmpg123_dep = dependency('libmpg123', version: '>= 1.31.2', required: get_option('mpg123'))
 decoder_features.set('ENABLE_MPG123', libmpg123_dep.found())
 if libmpg123_dep.found()
   decoder_plugins_sources += 'Mpg123DecoderPlugin.cxx'
@@ -166,7 +164,7 @@ if wildmidi_dep.found()
 endif
 
 libsidplay_dep = dependency('libsidplayfp',
-                            version: '>= 1.8',
+                            version: '>= 2',
                             include_type: 'system',
                             required: get_option('sidplay'))
 decoder_features.set('ENABLE_SIDPLAY', libsidplay_dep.found())

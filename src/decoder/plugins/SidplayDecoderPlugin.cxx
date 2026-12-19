@@ -19,6 +19,7 @@
 #include "util/AllocatedString.hxx"
 #include "util/CharUtil.hxx"
 #include "util/ByteOrder.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/StringCompare.hxx"
 #include "Log.hxx"
 
@@ -43,6 +44,13 @@
 
 #define SUBTUNE_PREFIX "tune_"
 
+#if LIBSIDPLAYFP_VERSION_MAJ < 3
+/* suppress deprecation warnings in libsidplayfp 2.14; this version
+   added a new play() method and deprecated the old one, however the
+   mix() method was added only in 2.15 */
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
 static constexpr Domain sidplay_domain("sidplay");
 
 struct SidplayGlobal {
@@ -63,7 +71,7 @@ struct SidplayGlobal {
 
 static SidplayGlobal *sidplay_global;
 
-static constexpr unsigned rom_size = 8192;
+static constexpr unsigned rom_size = 8_KiB;
 
 static void loadRom(const Path rom_path, uint8_t *dump)
 {
@@ -182,24 +190,20 @@ get_song_length(SidTune &tune) noexcept
 	if (sidplay_global->songlength_database == nullptr)
 		return SignedSongTime::Negative();
 
-#if LIBSIDPLAYFP_VERSION_MAJ >= 2
 	const auto lengthms =
 		sidplay_global->songlength_database->lengthMs(tune);
 	/* check for new song length format since HVSC#68 or later */
 	if (lengthms < 0)
 	{
-#endif
 		/* old song lenghth format */
 		const auto length =
 			sidplay_global->songlength_database->length(tune);
 		if (length >= 0)
 			return SignedSongTime::FromS(length);
 		return SignedSongTime::Negative();
-
-#if LIBSIDPLAYFP_VERSION_MAJ >= 2
 	}
+
 	return SignedSongTime::FromMS(lengthms);
-#endif
 }
 
 static void
@@ -320,18 +324,13 @@ sidplay_file_decode(DecoderClient &client, Path path_fs)
 
 	using sidplayfp_time_t = uint_least32_t;
 
-#if LIBSIDPLAYFP_VERSION_MAJ >= 2
 	constexpr unsigned timebase = 1000;
-#else
-	constexpr unsigned timebase = 1;
-#endif
 	const sidplayfp_time_t end_time = duration.IsNegative()
 		? std::numeric_limits<sidplayfp_time_t>::max()
-		: duration.ToScale<uint64_t>(timebase);
+		: duration.ToScale<uint_least64_t>(timebase);
 
-	/* if this is positive, then we're currently seeking; skip all
-	   samples until the player reaches this time stamp and then
-	   call CommandFinished() */
+	/* while the player is before this time stamp, we're
+	   seeking; skip all samples */
 	sidplayfp_time_t min_time = 0;
 
 	sidplayfp_time_t time = 0;
@@ -358,28 +357,22 @@ sidplay_file_decode(DecoderClient &client, Path path_fs)
 		const size_t n_samples = result;
 #endif
 
-#if LIBSIDPLAYFP_VERSION_MAJ >= 2
 		time = player.timeMs();
-#else
-		time = player.time();
-#endif
 
-		if (min_time > 0) {
-			if (time < min_time)
-				/* still seeking */
-				continue;
+		if (time < min_time) {
+			/* still seeking; discard the samples, but
+			   check for new commands */
+			cmd = client.GetCommand();
+		} else {
+			client.SubmitTimestamp(FloatDuration{time} / timebase);
 
-			min_time = 0;
-			client.CommandFinished();
+			cmd = client.SubmitAudio(nullptr,
+						 std::span{buffer}.first(n_samples),
+						 0);
 		}
 
-		client.SubmitTimestamp(FloatDuration{time} / timebase);
-
-		cmd = client.SubmitAudio(nullptr, std::span{buffer}.first(n_samples),
-					 0);
-
 		if (cmd == DecoderCommand::SEEK) {
-			min_time = client.GetSeekTime().ToScale(timebase);
+			min_time = client.GetSeekTime().ToScale<uint_least64_t>(timebase);
 
 			/* can't rewind so return to zero and seek forward */
 			if (min_time < time) {
@@ -391,8 +384,11 @@ sidplay_file_decode(DecoderClient &client, Path path_fs)
 				time = 0;
 			}
 
-			if (min_time == 0)
-				client.CommandFinished();
+			/* don't block the player while the emulator
+			   runs to the seek time (which may take
+			   minutes); the following iterations skip
+			   the samples */
+			client.CommandFinished();
 		}
 	}
 }
@@ -567,8 +563,12 @@ static constexpr const char *sidplay_suffixes[] = {
 	nullptr
 };
 
-constexpr DecoderPlugin sidplay_decoder_plugin =
-	DecoderPlugin("sidplay", sidplay_file_decode, sidplay_scan_file)
-	.WithInit(sidplay_init, sidplay_finish)
-	.WithContainer(sidplay_container_scan)
-	.WithSuffixes(sidplay_suffixes);
+constexpr DecoderPlugin sidplay_decoder_plugin{
+	.name = "sidplay",
+	.init = sidplay_init,
+	.finish = sidplay_finish,
+	.file_decode = sidplay_file_decode,
+	.scan_file = sidplay_scan_file,
+	.container_scan = sidplay_container_scan,
+	.suffixes = sidplay_suffixes,
+};

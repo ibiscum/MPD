@@ -7,15 +7,14 @@
 #include "FfmpegIo.hxx"
 #include "../DecoderAPI.hxx"
 #include "input/InputStream.hxx"
+#include "util/ByteSizes.hxx"
 
 extern "C" {
 #include <libavutil/mem.h>
-#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(58, 29, 100)
 #include <libavutil/error.h>
-#endif
 }
 
-AvioStream::~AvioStream()
+AvioStream::~AvioStream() noexcept
 {
 	if (io != nullptr) {
 		av_free(io->buffer);
@@ -24,7 +23,7 @@ AvioStream::~AvioStream()
 }
 
 inline int
-AvioStream::Read(std::span<std::byte> dest)
+AvioStream::Read(std::span<std::byte> dest) noexcept
 {
 	const auto nbytes = decoder_read(client, input, dest);
 	if (nbytes == 0)
@@ -34,7 +33,7 @@ AvioStream::Read(std::span<std::byte> dest)
 }
 
 inline int64_t
-AvioStream::Seek(int64_t pos, int whence)
+AvioStream::Seek(int64_t pos, int whence) noexcept
 {
 	switch (whence) {
 	case SEEK_SET:
@@ -70,7 +69,7 @@ AvioStream::Seek(int64_t pos, int whence)
 }
 
 int
-AvioStream::_Read(void *opaque, uint8_t *buf, int size)
+AvioStream::_Read(void *opaque, uint8_t *buf, int size) noexcept
 {
 	AvioStream &stream = *(AvioStream *)opaque;
 
@@ -78,7 +77,7 @@ AvioStream::_Read(void *opaque, uint8_t *buf, int size)
 }
 
 int64_t
-AvioStream::_Seek(void *opaque, int64_t pos, int whence)
+AvioStream::_Seek(void *opaque, int64_t pos, int whence) noexcept
 {
 	AvioStream &stream = *(AvioStream *)opaque;
 
@@ -86,9 +85,9 @@ AvioStream::_Seek(void *opaque, int64_t pos, int whence)
 }
 
 bool
-AvioStream::Open()
+AvioStream::Open() noexcept
 {
-	constexpr size_t BUFFER_SIZE = 8192;
+	constexpr size_t BUFFER_SIZE = 8_KiB;
 	auto buffer = (unsigned char *)av_malloc(BUFFER_SIZE);
 	if (buffer == nullptr)
 		return false;

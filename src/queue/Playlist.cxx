@@ -134,7 +134,7 @@ playlist::UpdateQueuedSong(PlayerControl &pc,
 		const unsigned current_position =
 			queue.OrderToPosition(current);
 
-		queue.ShuffleOrder();
+		queue.ShuffleOrder(current_position);
 
 		/* make sure that the current still points to
 		   the current song, after the song order has been
@@ -322,14 +322,10 @@ playlist::GetNextPosition() const noexcept
 	if (current < 0)
 		return -1;
 
-	if (queue.single != SingleMode::OFF && queue.repeat)
-		return queue.OrderToPosition(current);
-	else if (queue.IsValidOrder(current + 1))
-		return queue.OrderToPosition(current + 1);
-	else if (queue.repeat)
-		return queue.OrderToPosition(0);
-
-	return -1;
+	const int next_order = queue.GetNextOrder(current);
+	return next_order >= 0
+		? queue.OrderToPosition(next_order)
+		: -1;
 }
 
 void

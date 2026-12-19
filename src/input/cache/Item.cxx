@@ -33,13 +33,26 @@ InputCacheItem::RemoveLease(InputCacheLease &lease) noexcept
 	if (i == next_lease)
 		++next_lease;
 	leases.erase(i);
+}
 
-	// TODO: ensure that OnBufferAvailable() isn't currently running
+void
+InputCacheItem::ReplaceLease(InputCacheLease &old_lease,
+			     InputCacheLease &new_lease) noexcept
+{
+	const std::lock_guard lock{mutex};
+	auto i = leases.iterator_to(old_lease);
+	if (i == next_lease)
+		++next_lease;
+	leases.erase(i);
+	leases.push_back(new_lease);
 }
 
 void
 InputCacheItem::OnBufferAvailable(std::unique_lock<Mutex> &lock) noexcept
 {
+	/* the mutex is held during all callbacks, so RemoveLease()
+	   blocks until OnBufferAvailable() has returned; #next_lease
+	   only protects against callbacks which unlock the mutex */
 	for (auto i = leases.begin(); i != leases.end(); i = next_lease) {
 		next_lease = std::next(i);
 		i->OnInputCacheAvailable(lock);

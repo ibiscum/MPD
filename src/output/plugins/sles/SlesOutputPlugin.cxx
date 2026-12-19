@@ -11,8 +11,15 @@
 #include "thread/Cond.hxx"
 #include "util/Domain.hxx"
 #include "util/ByteOrder.hxx"
+#include "util/ByteSizes.hxx"
 #include "mixer/plugins/AndroidMixerPlugin.hxx"
 #include "Log.hxx"
+
+#ifdef ANDROID
+#include "android/AudioFocus.hxx"
+#include "java/Global.hxx"
+#include "Main.hxx"
+#endif
 
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
@@ -23,7 +30,7 @@
 
 class SlesOutput final : AudioOutput  {
 	static constexpr unsigned N_BUFFERS = 3;
-	static constexpr size_t BUFFER_SIZE = 65536;
+	static constexpr std::size_t BUFFER_SIZE = 64_KiB;
 
 	SLES::Object engine_object, mix_object, play_object;
 	SLES::Play play;
@@ -40,6 +47,20 @@ class SlesOutput final : AudioOutput  {
 	Cond cond;
 
 	bool pause, cancel;
+
+#ifdef ANDROID
+	/**
+	 * Request the Android audio focus while playing?  (Setting
+	 * "audio_focus")
+	 */
+	const bool audio_focus_enabled;
+
+	/**
+	 * Has the audio focus been requested (and not yet
+	 * abandoned)?
+	 */
+	bool audio_focus_requested = false;
+#endif
 
 	/**
 	 * The number of buffers queued to OpenSLES.
@@ -66,11 +87,16 @@ class SlesOutput final : AudioOutput  {
 	 */
 	uint8_t buffers[N_BUFFERS][BUFFER_SIZE];
 
-	SlesOutput():AudioOutput(FLAG_PAUSE) {}
+	explicit SlesOutput([[maybe_unused]] const ConfigBlock &block)
+		:AudioOutput(FLAG_PAUSE)
+#ifdef ANDROID
+		, audio_focus_enabled(block.GetBlockValue("audio_focus", true))
+#endif
+	{}
 
 public:
-	static AudioOutput *Create(EventLoop &, const ConfigBlock &) {
-		return new SlesOutput();
+	static AudioOutput *Create(EventLoop &, const ConfigBlock &block) {
+		return new SlesOutput(block);
 	}
 
 private:
@@ -90,6 +116,30 @@ private:
 	bool Pause() override;
 
 private:
+	void RequestAudioFocus() noexcept {
+#ifdef ANDROID
+		if (!audio_focus_enabled || audio_focus_requested)
+			return;
+
+		audio_focus_requested = true;
+
+		if (audio_focus != nullptr)
+			audio_focus->Request(Java::GetEnv());
+#endif
+	}
+
+	void AbandonAudioFocus() noexcept {
+#ifdef ANDROID
+		if (!audio_focus_requested)
+			return;
+
+		audio_focus_requested = false;
+
+		if (audio_focus != nullptr)
+			audio_focus->Abandon(Java::GetEnv());
+#endif
+	}
+
 	void PlayedCallback();
 
 	/**
@@ -175,16 +225,31 @@ SlesOutput::Open(AudioFormat &audio_format)
 	format_pcm.representation = SL_ANDROID_PCM_REPRESENTATION_SIGNED_INT;
 
 	switch (audio_format.format) {
-		/* note: Android doesn't support
-		   SL_PCMSAMPLEFORMAT_FIXED_24 and
-		   SL_PCMSAMPLEFORMAT_FIXED_32, so let's not bother
-		   implement it here; SL_PCMSAMPLEFORMAT_FIXED_8
-		   appears to be unsigned, so not usable for us (and
-		   converting S8 to U8 is not worth the trouble) */
+		/* note: SL_PCMSAMPLEFORMAT_FIXED_8 is unsigned on
+		   Android, so not usable for us (and converting S8 to
+		   U8 is not worth the trouble) */
 
 	case SampleFormat::S16:
 		/* bitsPerSample and containerSize already set for 16
 		   bit */
+		break;
+
+	case SampleFormat::S24_P32:
+		/* Android requires containerSize==bitsPerSample, so
+		   it doesn't support 24 bit samples in 32 bit
+		   containers; let MPD convert to 32 bit, which is
+		   lossless */
+		audio_format.format = SampleFormat::S32;
+		[[fallthrough]];
+
+	case SampleFormat::S32:
+		/* 32 bit integer samples require Android's OpenSLES
+		   extension (API level 21) */
+		format_pcm.formatType = SL_ANDROID_DATAFORMAT_PCM_EX;
+		format_pcm.bitsPerSample = format_pcm.containerSize =
+			SL_PCMSAMPLEFORMAT_FIXED_32;
+		/* representation is already
+		   SL_ANDROID_PCM_REPRESENTATION_SIGNED_INT */
 		break;
 
 	case SampleFormat::FLOAT:
@@ -311,6 +376,8 @@ SlesOutput::Open(AudioFormat &audio_format)
 void
 SlesOutput::Close() noexcept
 {
+	AbandonAudioFocus();
+
 	play.SetPlayState(SL_PLAYSTATE_STOPPED);
 	play_object.Destroy();
 	mix_object.Destroy();
@@ -320,6 +387,8 @@ SlesOutput::Close() noexcept
 std::size_t
 SlesOutput::Play(std::span<const std::byte> src)
 {
+	RequestAudioFocus();
+
 	cancel = false;
 
 	if (pause) {
@@ -390,6 +459,8 @@ SlesOutput::Cancel() noexcept
 bool
 SlesOutput::Pause()
 {
+	AbandonAudioFocus();
+
 	cancel = false;
 
 	if (pause)
@@ -408,8 +479,14 @@ inline void
 SlesOutput::PlayedCallback()
 {
 	const std::lock_guard protect{mutex};
-	assert(n_queued > 0);
-	--n_queued;
+
+	/* ask OpenSL ES instead of decrementing our counter, because
+	   this callback may be invoked for a buffer that was consumed
+	   right before Cancel() cleared the queue */
+	if (SLAndroidSimpleBufferQueueState state;
+	    queue.GetState(&state) == SL_RESULT_SUCCESS)
+		n_queued = state.count;
+
 	cond.notify_one();
 }
 

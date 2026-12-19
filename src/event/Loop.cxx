@@ -411,7 +411,7 @@ EventLoop::CountOwnUringOperations() const noexcept
 
 	n += uring_poll && uring_poll->IsUringPending();
 
-#ifdef HAVE_THREADED_EVENT_LOOP
+#if defined(HAVE_THREADED_EVENT_LOOP) && defined(USE_EVENTFD)
 	n += uring_wake && uring_wake->IsUringPending();
 #endif
 
@@ -506,6 +506,10 @@ EventLoop::Run() noexcept
 
 	FlushClockCaches();
 
+#ifdef ENABLE_EVENT_LOOP_STATS
+	Event::TimePoint busy_since = SteadyNow();
+#endif
+
 	while (!quit) {
 		again = false;
 
@@ -553,7 +557,26 @@ EventLoop::Run() noexcept
 		if (!next.empty())
 			timeout = Event::Duration{0};
 
+#ifdef ENABLE_EVENT_LOOP_STATS
+		Event::TimePoint idle_since;
+		if (timeout.count() > 0) {
+			const auto now = SteadyNow();
+			stats.busy_duration += now - busy_since;
+			idle_since = now;
+		}
+#endif
+
 		Wait(timeout);
+
+#ifdef ENABLE_EVENT_LOOP_STATS
+		if (timeout.count() != 0) {
+			FlushClockCaches();
+			const auto now = SteadyNow();
+			stats.idle_duration += now - idle_since;
+			++stats.iterations;
+			busy_since = now;
+		}
+#endif
 
 		idle.splice(std::next(idle.begin()), next);
 

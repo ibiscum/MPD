@@ -4,6 +4,8 @@
 #include "config.h"
 #include "Instance.hxx"
 #include "Partition.hxx"
+#include "PlaylistDirectory.hxx"
+#include "PlaylistError.hxx"
 #include "protocol/IdleFlags.hxx"
 #include "StateFile.hxx"
 #include "Stats.hxx"
@@ -19,6 +21,7 @@
 #ifdef ENABLE_DATABASE
 #include "db/DatabaseError.hxx"
 #include "db/Interface.hxx"
+#include "db/DatabasePlugin.hxx"
 #include "db/update/Service.hxx"
 #include "storage/StorageInterface.hxx"
 
@@ -39,7 +42,8 @@
 
 #endif
 
-Instance::Instance() = default;
+Instance::Instance(const ConfigData &raw_config)
+	:permissions(raw_config) {}
 
 Instance::~Instance() noexcept
 {
@@ -68,7 +72,7 @@ Instance::OnStateModified() noexcept
 }
 
 Partition *
-Instance::FindPartition(const char *name) noexcept
+Instance::FindPartition(const std::string_view name) noexcept
 {
 	for (auto &partition : partitions)
 		if (partition.name == name)
@@ -89,6 +93,21 @@ Instance::DeletePartition(Partition &partition) noexcept
 			break;
 		}
 	}
+}
+
+Partition *
+Instance::FindOwningPartition(AudioOutputControl &ao) noexcept
+{
+	return static_cast<Partition *>(ao.GetMixerListener());
+}
+
+PlaylistDirectory &
+Instance::GetStoredPlaylistsOrThrow() const
+{
+	if (!stored_playlists)
+		throw PlaylistError{PlaylistResult::DISABLED, "Stored playlists are disabled"};
+
+	return *stored_playlists;
 }
 
 #ifdef ENABLE_DATABASE
@@ -116,7 +135,10 @@ Instance::OnDatabaseModified() noexcept
 		partition.DatabaseModified(*database);
 
 #ifdef ENABLE_SQLITE
-	if (sticker_database)
+	if (sticker_database &&
+	    /* the StickerCleanupService accesses the database
+	       from its own thread */
+	    !database->GetPlugin().IsMainThreadOnly())
 		StartStickerCleanup();
 #endif
 }

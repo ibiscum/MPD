@@ -3,6 +3,8 @@
 
 #include "DecoderAPI.hxx"
 #include "input/InputStream.hxx"
+#include "util/AllocatedArray.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/IntOverflow.hxx"
 #include "Log.hxx"
 
@@ -33,8 +35,14 @@ decoder_read_much(DecoderClient *client, InputStream &is,
 
 	while (!dest.empty() && !is.LockIsEOF()) {
 		size_t nbytes = decoder_read(client, is, dest);
-		if (nbytes == 0)
-			return false;
+		if (nbytes == 0) {
+			if (is.KnownSize())
+				return 0;
+
+			/* with unknown size, this is how end of file
+			   is detected; return what we have so far */
+			break;
+		}
 
 		dest = dest.subspan(nbytes);
 		total += nbytes;
@@ -111,4 +119,52 @@ decoder_seek(DecoderClient *client, InputStream &is, offset_type new_offset) noe
 		return false;
 
 	return decoder_skip(client, is, new_offset - is.GetOffset());
+}
+
+AllocatedArray<std::byte>
+decoder_read_all(const Domain &domain, DecoderClient *client,
+		 InputStream &is) noexcept
+{
+	//known/unknown size, preallocate array, lets read in chunks
+
+	static constexpr size_t PREALLOC_BLOCK = 256_KiB;
+	static constexpr offset_type FILE_LIMIT = 100_MiB;
+
+	const bool is_stream = !is.KnownSize();
+	size_t buffer_size;
+
+	if (is_stream)
+		buffer_size = PREALLOC_BLOCK;
+	else {
+		const auto size = is.GetSize();
+
+		if (size == 0) {
+			LogWarning(domain, "file is empty");
+			return nullptr;
+		}
+
+		if (size > FILE_LIMIT) {
+			LogWarning(domain, "file too large");
+			return nullptr;
+		}
+
+		buffer_size = size;
+	}
+
+	AllocatedArray<std::byte> buffer{buffer_size};
+
+	const auto nbytes = decoder_read_much(client, is, buffer);
+	if (nbytes < buffer.size()) {
+		if (!is.LockIsEOF())
+			/* I/O error - skip this song */
+			return nullptr;
+	} else {
+		if (is_stream) {
+			LogWarning(domain, "stream too large");
+			return nullptr;
+		}
+	}
+
+	buffer.SetSize(nbytes);
+	return buffer;
 }

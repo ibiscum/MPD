@@ -14,6 +14,7 @@
 #include "tag/Mask.hxx"
 #include "event/FullyBufferedSocket.hxx"
 #include "event/CoarseTimerEvent.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/IntrusiveList.hxx"
 
 #include <cstddef>
@@ -77,7 +78,7 @@ public:
 	 * The maximum number of bytes transmitted in a binary
 	 * response.  Can be changed with the "binarylimit" command.
 	 */
-	size_t binary_limit = 8192;
+	std::size_t binary_limit = 8_KiB;
 
 	/**
 	 * This caches the last "albumart" InputStream instance, to
@@ -135,6 +136,10 @@ public:
 
 	using FullyBufferedSocket::GetEventLoop;
 	using FullyBufferedSocket::GetOutputMaxSize;
+
+	std::string_view GetName() const noexcept {
+		return name;
+	}
 
 	[[gnu::pure]]
 	bool IsExpired() const noexcept {
@@ -234,8 +239,15 @@ public:
 
 	/**
 	 * Called by the current #BackgroundCommand when it has
-	 * finished, after sending the response.  This method then
-	 * deletes the #BackgroundCommand.
+	 * finished, before sending the response.  This detaches the
+	 * #BackgroundCommand from this object and returns ownership
+	 * to the caller.
+	 */
+	std::unique_ptr<BackgroundCommand> TakeFinishedBackgroundCommand() noexcept;
+
+	/**
+	 * Called by the finished #BackgroundCommand after sending the
+	 * response.
 	 */
 	void OnBackgroundCommandFinished() noexcept;
 

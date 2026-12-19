@@ -32,18 +32,30 @@ Client::SetBackgroundCommand(std::unique_ptr<BackgroundCommand> _bc) noexcept
 	timeout_event.Cancel();
 }
 
-void
-Client::OnBackgroundCommandFinished() noexcept
+std::unique_ptr<BackgroundCommand>
+Client::TakeFinishedBackgroundCommand() noexcept
 {
 	assert(background_command);
 
-	background_command.reset();
+	return std::move(background_command);
+}
 
-	/* just in case OnSocketInput() has returned
-	   InputResult::PAUSE meanwhile */
-	ResumeInput();
+void
+Client::OnBackgroundCommandFinished() noexcept
+{
+	assert(!background_command);
+
+	if (IsExpired())
+		/* sending the response has failed */
+		return;
 
 	timeout_event.Schedule(client_timeout);
+
+	/* just in case OnSocketInput() has returned
+	   InputResult::PAUSE meanwhile; this must be the last
+	   access to this object, because processing the buffered
+	   input may delete it (e.g. with the "close" command) */
+	ResumeInput();
 }
 
 void

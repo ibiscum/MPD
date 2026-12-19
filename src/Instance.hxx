@@ -5,6 +5,7 @@
 #define MPD_INSTANCE_HXX
 
 #include "config.h"
+#include "config/PermissionConfig.hxx"
 #include "output/AllOutputs.hxx"
 #include "db/Features.hxx" // for ENABLE_DATABASE
 #include "event/Loop.hxx"
@@ -46,6 +47,7 @@ class RemoteTagCache;
 class StickerDatabase;
 class StickerCleanupService;
 class InputCacheManager;
+class PlaylistDirectory;
 
 /**
  * A utility class which, when used as the first base class, ensures
@@ -73,6 +75,8 @@ struct Instance final
 	, public RemoteTagCacheHandler
 #endif
 {
+	const PermissionConfig permissions;
+
 	/**
 	 * A thread running an #EventLoop for non-blocking (bulk) I/O.
 	 */
@@ -97,6 +101,8 @@ struct Instance final
 	 * partitions.
 	 */
 	MaskMonitor idle_monitor{event_loop, BIND_THIS_METHOD(OnIdle)};
+
+	std::unique_ptr<PlaylistDirectory> stored_playlists;
 
 #ifdef ENABLE_NEIGHBOR_PLUGINS
 	std::unique_ptr<NeighborGlue> neighbors;
@@ -142,7 +148,7 @@ struct Instance final
 	bool inhibit_idle = false;
 #endif
 
-	Instance();
+	explicit Instance(const ConfigData &raw_config);
 	~Instance() noexcept;
 
 	/**
@@ -174,11 +180,28 @@ struct Instance final
 	 * no such partition was found.
 	 */
 	[[gnu::pure]]
-	Partition *FindPartition(const char *name) noexcept;
+	Partition *FindPartition(std::string_view name) noexcept;
 
 	void DeletePartition(Partition &partition) noexcept;
 
 	void BeginShutdownPartitions() noexcept;
+
+	/**
+	 * Which #Partition owns the #AudioOutputControl?
+	 */
+	[[gnu::pure]]
+	static Partition *FindOwningPartition(AudioOutputControl &ao) noexcept;
+
+	PlaylistDirectory *GetStoredPlaylists() const noexcept {
+		return stored_playlists.get();
+	}
+
+	/**
+	 * Returns the global #PlaylistDirectory.  Throws
+	 * #PlaylistError if this MPD configuration has no
+	 * `playlist_directory`.
+	 */
+	PlaylistDirectory &GetStoredPlaylistsOrThrow() const;
 
 #ifdef ENABLE_DATABASE
 	/**

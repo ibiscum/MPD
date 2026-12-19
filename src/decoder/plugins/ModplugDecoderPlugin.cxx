@@ -2,11 +2,10 @@
 // Copyright The Music Player Daemon Project
 
 #include "ModplugDecoderPlugin.hxx"
-#include "ModCommon.hxx"
 #include "../DecoderAPI.hxx"
-#include "input/InputStream.hxx"
 #include "tag/Handler.hxx"
 #include "lib/fmt/RuntimeError.hxx"
+#include "thread/Mutex.hxx"
 #include "util/Domain.hxx"
 #include "Log.hxx"
 
@@ -19,6 +18,7 @@
 #include <libmodplug/modplug.h>
 
 #include <cassert>
+#include <mutex>
 
 static constexpr Domain modplug_domain("modplug");
 
@@ -26,6 +26,12 @@ static constexpr size_t MODPLUG_FRAME_SIZE = 4096;
 
 static int modplug_loop_count;
 static unsigned char modplug_resampling_mode;
+
+/**
+ * libmodplug's settings and mixer state are global, so all libmodplug
+ * calls must be serialized.
+ */
+static Mutex modplug_mutex;
 
 static bool
 modplug_decoder_init(const ConfigBlock &block)
@@ -53,36 +59,33 @@ modplug_decoder_init(const ConfigBlock &block)
 }
 
 static ModPlugFile *
-LoadModPlugFile(DecoderClient *client, InputStream &is)
+LoadModPlugFile(std::span<const std::byte> src) noexcept
 {
-	const auto buffer = mod_loadfile(&modplug_domain, client, is);
-	if (buffer == nullptr) {
-		LogWarning(modplug_domain, "could not load stream");
-		return nullptr;
-	}
-
-	ModPlugFile *f = ModPlug_Load(buffer.data(), buffer.size());
-	return f;
+	const std::lock_guard lock{modplug_mutex};
+	return ModPlug_Load(src.data(), src.size());
 }
 
 static void
-mod_decode(DecoderClient &client, InputStream &is)
+mod_decode(DecoderClient &client, std::span<const std::byte> src)
 {
 	ModPlug_Settings settings;
 	int ret;
 	char audio_buffer[MODPLUG_FRAME_SIZE];
 
-	ModPlug_GetSettings(&settings);
-	/* alter setting */
-	settings.mResamplingMode = modplug_resampling_mode;
-	settings.mChannels = 2;
-	settings.mBits = 16;
-	settings.mFrequency = 44100;
-	settings.mLoopCount = modplug_loop_count;
-	/* insert more setting changes here */
-	ModPlug_SetSettings(&settings);
+	{
+		const std::lock_guard lock{modplug_mutex};
+		ModPlug_GetSettings(&settings);
+		/* alter setting */
+		settings.mResamplingMode = modplug_resampling_mode;
+		settings.mChannels = 2;
+		settings.mBits = 16;
+		settings.mFrequency = 44100;
+		settings.mLoopCount = modplug_loop_count;
+		/* insert more setting changes here */
+		ModPlug_SetSettings(&settings);
+	}
 
-	ModPlugFile *f = LoadModPlugFile(&client, is);
+	ModPlugFile *f = LoadModPlugFile(src);
 	if (f == nullptr) {
 		LogWarning(modplug_domain, "could not decode stream");
 		return;
@@ -91,12 +94,16 @@ mod_decode(DecoderClient &client, InputStream &is)
 	static constexpr AudioFormat audio_format(44100, SampleFormat::S16, 2);
 	assert(audio_format.IsValid());
 
-	client.Ready(audio_format, is.IsSeekable(),
+	client.Ready(audio_format, true,
 		     SongTime::FromMS(ModPlug_GetLength(f)));
 
 	DecoderCommand cmd;
 	do {
-		ret = ModPlug_Read(f, audio_buffer, MODPLUG_FRAME_SIZE);
+		{
+			const std::lock_guard lock{modplug_mutex};
+			ret = ModPlug_Read(f, audio_buffer, MODPLUG_FRAME_SIZE);
+		}
+
 		if (ret <= 0)
 			break;
 
@@ -105,26 +112,30 @@ mod_decode(DecoderClient &client, InputStream &is)
 					 0);
 
 		if (cmd == DecoderCommand::SEEK) {
+			const std::lock_guard lock{modplug_mutex};
 			ModPlug_Seek(f, client.GetSeekTime().ToMS());
 			client.CommandFinished();
 		}
 
 	} while (cmd != DecoderCommand::STOP);
 
+	const std::lock_guard lock{modplug_mutex};
 	ModPlug_Unload(f);
 }
 
 static bool
-modplug_scan_stream(InputStream &is, TagHandler &handler) noexcept
+modplug_scan_memory(std::span<const std::byte> src, TagHandler &handler) noexcept
 {
-	ModPlugFile *f = LoadModPlugFile(nullptr, is);
+	ModPlugFile *f = LoadModPlugFile(src);
 	if (f == nullptr)
 		return false;
+
+	const std::lock_guard lock{modplug_mutex};
 
 	handler.OnDuration(SongTime::FromMS(ModPlug_GetLength(f)));
 
 	const char *title = ModPlug_GetName(f);
-	if (title != nullptr)
+	if (title != nullptr && *title != 0)
 		handler.OnTag(TAG_TITLE, title);
 
 	ModPlug_Unload(f);
@@ -139,7 +150,10 @@ static constexpr const char *mod_suffixes[] = {
 	nullptr
 };
 
-constexpr DecoderPlugin modplug_decoder_plugin =
-	DecoderPlugin("modplug", mod_decode, modplug_scan_stream)
-	.WithInit(modplug_decoder_init)
-	.WithSuffixes(mod_suffixes);
+constexpr DecoderPlugin modplug_decoder_plugin{
+	.name = "modplug",
+	.init = modplug_decoder_init,
+	.memory_decode = mod_decode,
+	.scan_memory = modplug_scan_memory,
+	.suffixes = mod_suffixes,
+};

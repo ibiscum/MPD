@@ -7,6 +7,7 @@
 #include "pcm/AudioFormat.hxx"
 #include "pcm/Buffer.hxx"
 #include "lib/fmt/RuntimeError.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/DynamicFifoBuffer.hxx"
 #include "util/Serial.hxx"
 #include "util/SpanCast.hxx"
@@ -31,7 +32,7 @@ class FlacEncoder final : public Encoder {
 	 * This buffer will hold encoded data from libFLAC until it is
 	 * picked up with Read().
 	 */
-	DynamicFifoBuffer<std::byte> output_buffer{8192};
+	DynamicFifoBuffer<std::byte> output_buffer{8_KiB};
 
 public:
 	FlacEncoder(AudioFormat _audio_format, FLAC__StreamEncoder *_fse, unsigned _compression, bool _oggflac, bool _oggchaining);
@@ -213,13 +214,14 @@ FlacEncoder::SendTag(const Tag &tag)
 	flac_encoder_setup(fse, compression, oggflac, audio_format);
 
 	FLAC__StreamMetadata *metadata = FLAC__metadata_object_new(FLAC__METADATA_TYPE_VORBIS_COMMENT);
-	FLAC__StreamMetadata_VorbisComment_Entry entry;
 
 	for (const auto &item : tag) {
 		char name[64];
 		ToUpperASCII(name, tag_item_names[item.type], sizeof(name));
-		FLAC__metadata_object_vorbiscomment_entry_from_name_value_pair(&entry, name, item.value);
-		FLAC__metadata_object_vorbiscomment_append_comment(metadata, entry, false);
+
+		FLAC__StreamMetadata_VorbisComment_Entry entry;
+		if (FLAC__metadata_object_vorbiscomment_entry_from_name_value_pair(&entry, name, item.value))
+			FLAC__metadata_object_vorbiscomment_append_comment(metadata, entry, false);
 	}
 
 	FLAC__stream_encoder_set_metadata(fse,&metadata,1);

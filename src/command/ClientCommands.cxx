@@ -3,11 +3,12 @@
 
 #include "ClientCommands.hxx"
 #include "Request.hxx"
-#include "Permission.hxx"
+#include "Instance.hxx"
 #include "client/Client.hxx"
 #include "client/Response.hxx"
 #include "TagPrint.hxx"
 #include "client/StringNormalization.hxx"
+#include "config/PermissionConfig.hxx"
 #include "tag/ParseName.hxx"
 #include "tag/Type.hxx"
 #include "util/StringAPI.hxx"
@@ -44,7 +45,7 @@ handle_binary_limit(Client &client, Request args,
 CommandResult
 handle_password(Client &client, Request args, Response &r)
 {
-	const auto permission = GetPermissionFromPassword(args.front());
+	const auto permission = client.GetInstance().permissions.GetPermissionFromPassword(args.front());
 	if (!permission) {
 		r.Error(ACK_ERROR_PASSWORD, "incorrect password");
 		return CommandResult::ERROR;
@@ -109,8 +110,7 @@ handle_tagtypes(Client &client, Request request, Response &r)
 		tag_print_types_available(r);
 		return CommandResult::OK;
 	} else if (StringIsEqual(cmd, "reset")) {
-		client.tag_mask = TagMask::None();
-		client.tag_mask |= ParseTagMask(request);
+		client.tag_mask = ParseTagMask(request);
 		return CommandResult::OK;
 	} else {
 		r.Error(ACK_ERROR_ARG, "Unknown sub command");

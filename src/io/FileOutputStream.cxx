@@ -3,6 +3,7 @@
 
 #include "FileOutputStream.hxx"
 #include "lib/fmt/PathFormatter.hxx"
+#include "lib/fmt/RuntimeError.hxx"
 #include "lib/fmt/SystemError.hxx"
 
 #ifdef _WIN32
@@ -17,43 +18,43 @@
 
 #ifdef __linux__
 FileOutputStream::FileOutputStream(FileDescriptor _directory_fd,
-				   Path _path, Mode _mode)
+				   Path _path, Mode _mode, Access access)
 	:path(_path),
 	 directory_fd(_directory_fd),
 	 mode(_mode)
 {
-	Open();
+	Open(access);
 }
 #endif
 
-FileOutputStream::FileOutputStream(Path _path, Mode _mode)
+FileOutputStream::FileOutputStream(Path _path, Mode _mode, Access access)
 	:path(_path),
 #ifdef __linux__
 	 directory_fd(AT_FDCWD),
 #endif
 	 mode(_mode)
 {
-	Open();
+	Open(access);
 }
 
 inline void
-FileOutputStream::Open()
+FileOutputStream::Open(Access access)
 {
 	switch (mode) {
 	case Mode::CREATE:
-		OpenCreate(false);
+		OpenCreate(access, false);
 		break;
 
 	case Mode::CREATE_VISIBLE:
-		OpenCreate(true);
+		OpenCreate(access, true);
 		break;
 
 	case Mode::APPEND_EXISTING:
-		OpenAppend(false);
+		OpenAppend(access, false);
 		break;
 
 	case Mode::APPEND_OR_CREATE:
-		OpenAppend(true);
+		OpenAppend(access, true);
 		break;
 	}
 }
@@ -61,44 +62,53 @@ FileOutputStream::Open()
 #ifdef _WIN32
 
 inline void
-FileOutputStream::OpenCreate(bool visible)
+FileOutputStream::OpenCreate([[maybe_unused]] Access access, bool visible)
 {
 	if (!visible) {
 		/* attempt to create a temporary file */
 		tmp_path = path.WithSuffix(_T(".tmp"));
 		Delete(tmp_path);
 
-		handle = CreateFile(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
-				    CREATE_NEW,
-				    FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,
-				    nullptr);
-		if (handle != INVALID_HANDLE_VALUE)
+		handle = FileHandle{
+			CreateFile(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+				   CREATE_NEW,
+				   FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,
+				   nullptr)
+		};
+
+		if (IsDefined())
 			return;
 
 	}
 
-	handle = CreateFile(path.c_str(), GENERIC_WRITE, 0, nullptr,
-			    CREATE_ALWAYS,
-			    FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,
-			    nullptr);
+	handle = FileHandle{
+		CreateFile(path.c_str(), GENERIC_WRITE, 0, nullptr,
+			   CREATE_ALWAYS,
+			   FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,
+			   nullptr)
+	};
+
 	if (!IsDefined())
-		throw FmtLastError("Failed to create {}", path);
+		throw FmtLastError("Failed to create {:?}", path);
 }
 
 inline void
-FileOutputStream::OpenAppend(bool create)
+FileOutputStream::OpenAppend([[maybe_unused]] Access access, bool create)
 {
-	handle = CreateFile(path.c_str(), GENERIC_WRITE, 0, nullptr,
-			    create ? OPEN_ALWAYS : OPEN_EXISTING,
-			    FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,
-			    nullptr);
+	handle = FileHandle{
+		CreateFile(path.c_str(), GENERIC_WRITE, 0, nullptr,
+			   create ? OPEN_ALWAYS : OPEN_EXISTING,
+			   FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,
+			   nullptr)
+	};
+
 	if (!IsDefined())
-		throw FmtLastError("Failed to append to {}", path);
+		throw FmtLastError("Failed to append to {:?}", path);
 
 	if (!SeekEOF()) {
 		auto code = GetLastError();
 		Close();
-		throw FmtLastError(code, "Failed seek end-of-file of {}", path);
+		throw FmtLastError(code, "Failed seek end-of-file of {:?}", path);
 	}
 
 }
@@ -107,7 +117,7 @@ uint64_t
 FileOutputStream::Tell() const noexcept
 {
 	LONG high = 0;
-	DWORD low = SetFilePointer(handle, 0, &high, FILE_CURRENT);
+	DWORD low = SetFilePointer(handle.Get(), 0, &high, FILE_CURRENT);
 	if (low == 0xffffffff)
 		return 0;
 
@@ -120,12 +130,12 @@ FileOutputStream::Write(std::span<const std::byte> src)
 	assert(IsDefined());
 
 	DWORD nbytes;
-	if (!WriteFile(handle, src.data(), src.size(), &nbytes, nullptr))
-		throw FmtLastError("Failed to write to {}", GetPath());
+	if (!WriteFile(handle.Get(), src.data(), src.size(), &nbytes, nullptr))
+		throw FmtLastError("Failed to write to {:?}", GetPath());
 
 	if (size_t(nbytes) != src.size())
 		throw FmtLastError(DWORD{ERROR_DISK_FULL},
-				   "Failed to write to {}",
+				   "Failed to write to {:?}",
 				   GetPath());
 }
 
@@ -134,8 +144,8 @@ FileOutputStream::Sync()
 {
 	assert(IsDefined());
 
-	if (!FlushFileBuffers(handle))
-		throw FmtLastError("Failed to sync {}", GetPath());
+	if (!FlushFileBuffers(handle.Get()))
+		throw FmtLastError("Failed to sync {:?}", GetPath());
 }
 
 void
@@ -173,26 +183,28 @@ try {
  */
 static bool
 OpenTempFile(FileDescriptor directory_fd,
-	     FileDescriptor &fd, Path path) noexcept
+	     FileDescriptor &fd, Path path,
+	     mode_t mode) noexcept
 {
 	if (directory_fd != FileDescriptor(AT_FDCWD))
-		return fd.Open({directory_fd, "."}, O_TMPFILE|O_WRONLY, 0666);
+		return fd.Open({directory_fd, "."}, O_TMPFILE|O_WRONLY, mode);
 
 	const auto directory = path.GetDirectoryName();
 	if (directory.IsNull())
 		return false;
 
-	return fd.Open(directory.c_str(), O_TMPFILE|O_WRONLY, 0666);
+	return fd.Open(directory.c_str(), O_TMPFILE|O_WRONLY, mode);
 }
 
 #endif /* HAVE_O_TMPFILE */
 
 inline void
-FileOutputStream::OpenCreate(bool visible)
+FileOutputStream::OpenCreate(Access access, bool visible)
 {
 #ifdef HAVE_O_TMPFILE
 	/* try Linux's O_TMPFILE first */
-	if (!visible && OpenTempFile(directory_fd, fd, GetPath())) {
+	if (!visible && OpenTempFile(directory_fd, fd, GetPath(),
+				     static_cast<mode_t>(access))) {
 		is_tmpfile = true;
 		return;
 	}
@@ -213,7 +225,7 @@ FileOutputStream::OpenCreate(bool visible)
 			    },
 #endif
 			    O_WRONLY|O_CREAT|O_EXCL,
-			    0666))
+			    static_cast<mode_t>(access)))
 			return;
 
 	}
@@ -228,15 +240,20 @@ FileOutputStream::OpenCreate(bool visible)
 #ifdef __linux__
 		    },
 #endif
-		    O_WRONLY|O_CREAT|O_TRUNC,
-		    0666))
-		throw FmtErrno("Failed to create {}", GetPath());
+		    O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,
+		    static_cast<mode_t>(access)))
+		throw FmtErrno("Failed to create {:?}", GetPath());
+
+	if (!fd.IsRegularFile()) {
+		fd.Close();
+		throw FmtRuntimeError("Not a regular file: {:?}", path);
+	}
 }
 
 inline void
-FileOutputStream::OpenAppend(bool create)
+FileOutputStream::OpenAppend(Access access, bool create)
 {
-	int flags = O_WRONLY|O_APPEND;
+	int flags = O_WRONLY|O_APPEND|O_NOFOLLOW;
 	if (create)
 		flags |= O_CREAT;
 
@@ -249,8 +266,14 @@ FileOutputStream::OpenAppend(bool create)
 #ifdef __linux__
 		     },
 #endif
-		     flags))
-		throw FmtErrno("Failed to append to {}", path);
+		     flags,
+		    static_cast<mode_t>(access)))
+		throw FmtErrno("Failed to append to {:?}", path);
+
+	if (!fd.IsRegularFile()) {
+		fd.Close();
+		throw FmtRuntimeError("Not a regular file: {:?}", path);
+	}
 }
 
 uint64_t
@@ -266,9 +289,9 @@ FileOutputStream::Write(std::span<const std::byte> src)
 
 	ssize_t nbytes = fd.Write(src);
 	if (nbytes < 0)
-		throw FmtErrno("Failed to write to {}", GetPath());
+		throw FmtErrno("Failed to write to {:?}", GetPath());
 	else if ((size_t)nbytes < src.size())
-		throw FmtErrno(ENOSPC, "Failed to write to {}", GetPath());
+		throw FmtErrno(ENOSPC, "Failed to write to {:?}", GetPath());
 }
 
 void
@@ -282,7 +305,7 @@ FileOutputStream::Sync()
 	const bool success = fsync(fd.Get()) == 0;
 #endif
 	if (!success)
-		throw FmtErrno("Failed to sync {}", GetPath());
+		throw FmtErrno("Failed to sync {:?}", GetPath());
 }
 
 void
@@ -298,12 +321,12 @@ try {
 		if (linkat(-1, ProcFdPath(fd),
 			   directory_fd.Get(), path.c_str(),
 			   AT_SYMLINK_FOLLOW) < 0)
-			throw FmtErrno("Failed to commit {}", path);
+			throw FmtErrno("Failed to commit {:?}", path);
 	}
 #endif
 
 	if (!Close()) {
-		throw FmtErrno("Failed to commit {}", path);
+		throw FmtErrno("Failed to commit {:?}", path);
 	}
 
 	if (tmp_path != nullptr)

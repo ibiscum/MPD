@@ -7,6 +7,7 @@
 #include "TimePrint.hxx"
 #include "TagPrint.hxx"
 #include "client/Response.hxx"
+#include "protocol/Verify.hxx"
 #include "fs/Traits.hxx"
 #include "lib/fmt/AudioFormatFormatter.hxx"
 #include "time/ChronoUtil.hxx"
@@ -18,14 +19,16 @@
 #define SONG_FILE "file: "
 
 static void
-song_print_uri(Response &r, const char *uri, bool base) noexcept
+song_print_uri(Response &r, std::string_view uri, bool base) noexcept
 {
+	assert(VerifyStringUTF8(uri));
+
 	std::string allocated;
 
 	if (base) {
 		uri = PathTraitsUTF8::GetBase(uri);
 	} else {
-		allocated = uri_remove_auth(uri);
+		allocated = UriRemoveAuth(uri);
 		if (!allocated.empty())
 			uri = allocated.c_str();
 	}
@@ -36,6 +39,9 @@ song_print_uri(Response &r, const char *uri, bool base) noexcept
 void
 song_print_uri(Response &r, const LightSong &song, bool base) noexcept
 {
+	assert(VerifyStringUTF8(song.uri));
+	assert(song.directory == nullptr || VerifyStringUTF8(song.directory));
+
 	if (!base && song.directory != nullptr)
 		r.Fmt(SONG_FILE "{}/{}\n",
 		      song.directory, song.uri);
@@ -50,16 +56,16 @@ song_print_uri(Response &r, const DetachedSong &song, bool base) noexcept
 }
 
 static void
-song_print_real_uri(Response &r, const char *real_uri, bool base) noexcept
+song_print_real_uri(Response &r, std::string_view real_uri, bool base) noexcept
 {
 	std::string allocated;
 
 	if (base) {
 		real_uri = PathTraitsUTF8::GetBase(real_uri);
 	} else {
-		allocated = uri_remove_auth(real_uri);
+		allocated = UriRemoveAuth(real_uri);
 		if (!allocated.empty())
-			real_uri = allocated.c_str();
+			real_uri = allocated;
 	}
 
 	r.Fmt("RealUri: {}\n", real_uri);

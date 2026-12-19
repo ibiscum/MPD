@@ -26,7 +26,8 @@ class Bzip2ArchiveFile final : public ArchiveFile {
 
 public:
 	Bzip2ArchiveFile(Path path, InputStreamPtr &&_is)
-		:name(NarrowPath(path.GetBase())),
+		:ArchiveFile(path),
+		 name(NarrowPath(path.GetBase())),
 		 istream(std::move(_is)) {
 		// remove .bz2 suffix
 		const size_t len = name.length();
@@ -49,11 +50,18 @@ class Bzip2InputStream final : public InputStream {
 
 	bool eof = false;
 
+	/**
+	 * Has at least one stream been decompressed completely?  A
+	 * file may consist of several concatenated streams (e.g. from
+	 * pbzip2).
+	 */
+	bool concatenated = false;
+
 	std::byte buffer[5000];
 
 public:
 	Bzip2InputStream(std::shared_ptr<InputStream> _input,
-			 const char *uri,
+			 std::string &&uri,
 			 Mutex &mutex);
 	~Bzip2InputStream() noexcept override;
 
@@ -68,6 +76,11 @@ public:
 private:
 	void Open();
 	bool FillBuffer();
+
+	/**
+	 * Prepare for decompressing the next concatenated stream.
+	 */
+	void Restart();
 };
 
 /* archive open && listing routine */
@@ -83,9 +96,9 @@ bz2_open(Path pathname)
 /* single archive handling */
 
 Bzip2InputStream::Bzip2InputStream(std::shared_ptr<InputStream> _input,
-				   const char *_uri,
+				   std::string &&_uri,
 				   Mutex &_mutex)
-	:InputStream(_uri, _mutex),
+	:InputStream(std::move(_uri), _mutex),
 	 input(std::move(_input))
 {
 	bzstream.next_in = (char *)buffer;
@@ -106,7 +119,8 @@ InputStreamPtr
 Bzip2ArchiveFile::OpenStream(const char *path,
 			     Mutex &mutex)
 {
-	return std::make_unique<Bzip2InputStream>(istream, path, mutex);
+	return std::make_unique<Bzip2InputStream>(istream, GetEntryUri(path),
+						  mutex);
 }
 
 inline bool
@@ -122,6 +136,19 @@ Bzip2InputStream::FillBuffer()
 	bzstream.next_in = reinterpret_cast<char *>(buffer);
 	bzstream.avail_in = count;
 	return true;
+}
+
+inline void
+Bzip2InputStream::Restart()
+{
+	BZ2_bzDecompressEnd(&bzstream);
+
+	/* this does not modify next_in/avail_in and
+	   next_out/avail_out */
+	if (BZ2_bzDecompressInit(&bzstream, 0, 0) != BZ_OK)
+		throw std::runtime_error("BZ2_bzDecompressInit() has failed");
+
+	concatenated = true;
 }
 
 size_t
@@ -143,6 +170,19 @@ Bzip2InputStream::Read(std::unique_lock<Mutex> &lock, std::span<std::byte> dest)
 		const int bz_result = BZ2_bzDecompress(&bzstream);
 
 		if (bz_result == BZ_STREAM_END) {
+			if (!FillBuffer()) {
+				eof = true;
+				break;
+			}
+
+			/* there is another stream */
+			Restart();
+			continue;
+		}
+
+		if (bz_result == BZ_DATA_ERROR_MAGIC && concatenated) {
+			/* trailing garbage after the last stream;
+			   ignore it, like bzip2 does */
 			eof = true;
 			break;
 		}

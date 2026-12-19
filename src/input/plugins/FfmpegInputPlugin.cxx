@@ -10,7 +10,16 @@
 #include "../ThreadInputStream.hxx"
 #include "PluginUnavailable.hxx"
 #include "../InputPlugin.hxx"
+#include "thread/ScopeUnlock.hxx"
+#include "util/ScopeExit.hxx"
 #include "util/StringAPI.hxx"
+#include "util/StringCompare.hxx"
+
+extern "C" {
+#include <libavutil/dict.h>
+}
+
+#include <atomic>
 
 using std::string_view_literals::operator""sv;
 
@@ -18,6 +27,11 @@ class FfmpegInputStream final : public ThreadInputStream {
 	static constexpr std::size_t BUFFER_SIZE = 256 * 1024;
 
 	Ffmpeg::IOContext io;
+
+	/**
+	 * Set by Cancel(); makes libavformat abort blocking I/O.
+	 */
+	std::atomic_bool cancelled = false;
 
 public:
 	FfmpegInputStream(std::string_view _uri, Mutex &_mutex)
@@ -37,6 +51,16 @@ public:
 
 	void Close() noexcept override {
 		io = {};
+	}
+
+	void Cancel() noexcept override {
+		cancelled = true;
+	}
+
+private:
+	static int InterruptCallback(void *opaque) noexcept {
+		const auto &is = *static_cast<const FfmpegInputStream *>(opaque);
+		return is.cancelled;
 	}
 };
 
@@ -92,10 +116,28 @@ input_ffmpeg_open(std::string_view uri, Mutex &mutex)
 void
 FfmpegInputStream::Open()
 {
-	io = {GetURI(), AVIO_FLAG_READ};
+	AVDictionary *options = nullptr;
+	AtScopeExit(&options) { av_dict_free(&options); };
+
+	if (StringStartsWith(GetURI(), "hls+"))
+		/* the (remote) HLS playlist may refer to arbitrary
+		   nested protocols such as "file:"; allow only
+		   network protocols */
+		av_dict_set(&options, "protocol_whitelist",
+			    "hls,http,https,tcp,tls,crypto,httpproxy", 0);
+
+	const AVIOInterruptCB interrupt_callback{InterruptCallback, this};
+
+	{
+		const ScopeUnlock unlock{mutex};
+		io = {GetURI(), AVIO_FLAG_READ, &options, &interrupt_callback};
+	}
 
 	seekable = (io->seekable & AVIO_SEEKABLE_NORMAL) != 0;
-	size = io.GetSize();
+
+	/* negative if unknown */
+	if (const auto _size = io.GetSize(); _size >= 0)
+		size = _size;
 
 	/* hack to make MPD select the "ffmpeg" decoder plugin - since
 	   avio.h doesn't tell us the MIME type of the resource, we

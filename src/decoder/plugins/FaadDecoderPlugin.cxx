@@ -5,12 +5,17 @@
 #include "../DecoderAPI.hxx"
 #include "../DecoderBuffer.hxx"
 #include "input/InputStream.hxx"
+#include "pcm/Buffer.hxx"
 #include "pcm/CheckAudioFormat.hxx"
+#include "pcm/Order.hxx"
+#include "pcm/PcmChannels.hxx"
 #include "tag/Handler.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/Domain.hxx"
 #include "util/SpanCast.hxx"
 #include "Log.hxx"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -23,6 +28,12 @@ static constexpr unsigned adts_sample_rates[] =
 };
 
 static constexpr Domain faad_decoder_domain("faad_decoder");
+
+/**
+ * Large enough for the largest ADTS frame (8191 bytes) plus the next
+ * frame's header.
+ */
+static constexpr std::size_t FAAD_BUFFER_SIZE = 16_KiB;
 
 /**
  * Check whether the buffer head is an ADTS frame, and return the frame
@@ -64,7 +75,10 @@ AdtsGetChannels(const uint8_t *frame) noexcept
 	assert(AdtsCheckFrame(frame));
 
 	/* extract 3-bit channel configuration from byte 2 (bits 2-0) */
-	return (frame[2] & 0x1) << 2 | (frame[3] >> 6);
+	const uint8_t configuration = (frame[2] & 0x1) << 2 | (frame[3] >> 6);
+
+	/* configuration 7 is 7.1 */
+	return configuration == 7 ? 8 : configuration;
 }
 
 /**
@@ -112,6 +126,18 @@ AdtsFindFrame(DecoderBuffer &buffer) noexcept
 			continue;
 		}
 
+		/* if another frame header follows, this is not just
+		   a sync word inside frame data (e.g. after seeking);
+		   at the end of the stream, this cannot be checked */
+		if (const auto next = FromBytesStrict<const uint8_t>(buffer.Need(frame_length + 6));
+		    next.empty())
+			r = FromBytesStrict<const uint8_t>(buffer.Read());
+		else if (AdtsCheckFrame(next.data() + frame_length) == 0) {
+			buffer.Consume(1);
+			continue;
+		} else
+			r = next;
+
 		/* found a full frame! */
 		return r.first(frame_length);
 	}
@@ -126,6 +152,9 @@ AdtsSongDuration(DecoderBuffer &buffer, const unsigned sample_rate) noexcept
 	const bool estimate = !is.CheapSeeking();
 	if (estimate && !is.KnownSize())
 		return SignedSongTime::Negative();
+
+	/* the offset of the first frame (after the ID3 tag) */
+	const auto start_offset = buffer.GetOffset();
 
 	/* Read all frames to ensure correct time and bitrate */
 	unsigned frames = 0;
@@ -145,7 +174,7 @@ AdtsSongDuration(DecoderBuffer &buffer, const unsigned sample_rate) noexcept
 
 			const auto offset = buffer.GetOffset();
 			const auto file_size = is.GetSize();
-			frames = (frames * file_size) / offset;
+			frames = (frames * (file_size - start_offset)) / (offset - start_offset);
 			break;
 		}
 	}
@@ -175,10 +204,15 @@ ScanFaadSong(DecoderBuffer &buffer, InputStream &is) noexcept
 	if (data.size() >= 10 && !memcmp(data.data(), "ID3", 3)) {
 		/* skip the ID3 tag */
 
-		tagsize = (data[6] << 21) | (data[7] << 14) |
-		    (data[8] << 7) | (data[9] << 0);
+		/* "synchsafe" integer: 7 bits per byte */
+		tagsize = ((data[6] & 0x7f) << 21) | ((data[7] & 0x7f) << 14) |
+		    ((data[8] & 0x7f) << 7) | (data[9] & 0x7f);
 
 		tagsize += 10;
+
+		/* ID3v2.4 footer flag */
+		if (data[5] & 0x10)
+			tagsize += 10;
 
 		if (!buffer.Skip(tagsize))
 			return {};
@@ -205,16 +239,69 @@ ScanFaadSong(DecoderBuffer &buffer, InputStream &is) noexcept
 
 		info.duration = AdtsSongDuration(buffer, info.sample_rate);
 
-		try {
-			is.LockSeek(tagsize);
-		} catch (...) {
-		}
-
-		buffer.Clear();
+		(void)buffer.Seek(tagsize);
 
 		return info;
 	} else
 		return {};
+}
+
+/**
+ * Is this the channel layout expected by FaadToFlacChannelOrder()?
+ */
+static bool
+IsSupportedChannelLayout(const NeAACDecFrameInfo &frame_info) noexcept
+{
+	static constexpr unsigned char mono[] = {
+		FRONT_CHANNEL_CENTER,
+	};
+
+	static constexpr unsigned char stereo[] = {
+		FRONT_CHANNEL_LEFT, FRONT_CHANNEL_RIGHT,
+	};
+
+	static constexpr unsigned char surround30[] = {
+		FRONT_CHANNEL_CENTER, FRONT_CHANNEL_LEFT, FRONT_CHANNEL_RIGHT,
+	};
+
+	static constexpr unsigned char surround50[] = {
+		FRONT_CHANNEL_CENTER, FRONT_CHANNEL_LEFT, FRONT_CHANNEL_RIGHT,
+		BACK_CHANNEL_LEFT, BACK_CHANNEL_RIGHT,
+	};
+
+	static constexpr unsigned char surround51[] = {
+		FRONT_CHANNEL_CENTER, FRONT_CHANNEL_LEFT, FRONT_CHANNEL_RIGHT,
+		BACK_CHANNEL_LEFT, BACK_CHANNEL_RIGHT, LFE_CHANNEL,
+	};
+
+	std::span<const unsigned char> expected;
+	switch (frame_info.channels) {
+	case 1:
+		expected = mono;
+		break;
+
+	case 2:
+		expected = stereo;
+		break;
+
+	case 3:
+		expected = surround30;
+		break;
+
+	case 5:
+		expected = surround50;
+		break;
+
+	case 6:
+		expected = surround51;
+		break;
+
+	default:
+		return false;
+	}
+
+	return std::equal(expected.begin(), expected.end(),
+			  frame_info.channel_position);
 }
 
 class FaadDecoder {
@@ -225,7 +312,6 @@ public:
 		NeAACDecConfigurationPtr config =
 			NeAACDecGetCurrentConfiguration(handle);
 		config->outputFormat = FAAD_FMT_FLOAT;
-		config->downMatrix = 1;
 		config->dontUpSampleImplicitSBR = 0;
 		NeAACDecSetConfiguration(handle, config);
 	}
@@ -281,8 +367,7 @@ public:
 static void
 FaadDecodeStream(DecoderClient &client, InputStream &is)
 {
-	DecoderBuffer buffer(&client, is,
-			     FAAD_MIN_STREAMSIZE * MAX_CHANNELS);
+	DecoderBuffer buffer(&client, is, FAAD_BUFFER_SIZE);
 
 	const auto info = ScanFaadSong(buffer, is);
 	if (!info.WasRecognized())
@@ -299,7 +384,15 @@ FaadDecodeStream(DecoderClient &client, InputStream &is)
 
 	/* initialize it */
 
-	const auto audio_format = decoder.Init(buffer);
+	auto audio_format = decoder.Init(buffer);
+
+	/* libfaad upmixes mono to stereo if the stream uses
+	   Parametric Stereo (HE-AACv2), but this is only known after
+	   decoding has started; since libfaad 2.11.4,
+	   NeAACDecInit() reports mono for these streams, therefore
+	   we always output stereo and convert mono frames */
+	if (audio_format.channels == 1)
+		audio_format.channels = 2;
 
 	/* initialize the MPD core */
 
@@ -308,6 +401,8 @@ FaadDecodeStream(DecoderClient &client, InputStream &is)
 		     total_time);
 
 	/* the decoder loop */
+
+	PcmBuffer pcm_buffer;
 
 	DecoderCommand cmd =  DecoderCommand::NONE;
 	unsigned kbit_rate = 0;
@@ -335,25 +430,26 @@ FaadDecodeStream(DecoderClient &client, InputStream &is)
 			   constant bit rate) */
 			const auto seek_offset = start_offset + static_cast<offset_type>((is.GetSize() - start_offset) * seek_time / total_seconds);
 
-			try {
-				is.LockSeek(seek_offset);
-				buffer.Clear();
-				decoder.PostSeekReset(seek_frame);
-
-				if (AdtsFindFrame(buffer).empty()) {
-					/* can't find anything here,
-					   and there's no going back -
-					   report the error and stop
-					   decoding */
-					client.SeekError();
-					break;
-				}
-
-				/* seeking was successful */
-				client.CommandFinished();
-			} catch (...) {
-				client.SeekError(std::current_exception());
+			if (!buffer.Seek(seek_offset)) {
+				client.SeekError();
+				break;
 			}
+
+			/* libfaad wants the AAC frame number, not the
+			   PCM frame number; each AAC frame has 1024
+			   samples at the ADTS sample rate */
+			decoder.PostSeekReset(static_cast<long>(seek_time * info.sample_rate / 1024));
+
+			if (AdtsFindFrame(buffer).empty()) {
+				/* can't find anything here, and
+				   there's no going back - report the
+				   error and stop decoding */
+				client.SeekError();
+				break;
+			}
+
+			/* seeking was successful */
+			client.CommandFinished();
 		}
 
 		/* find the next frame */
@@ -376,7 +472,12 @@ FaadDecodeStream(DecoderClient &client, InputStream &is)
 			break;
 		}
 
-		if (frame_info.channels != audio_format.channels) {
+		/* mono frames are converted to stereo (see above) */
+		const bool mono_to_stereo = frame_info.channels == 1 &&
+			audio_format.channels == 2;
+
+		if (frame_info.channels != audio_format.channels &&
+		    !mono_to_stereo) {
 			FmtNotice(faad_decoder_domain,
 				  "channel count changed from {} to {}",
 				  audio_format.channels, frame_info.channels);
@@ -403,7 +504,12 @@ FaadDecodeStream(DecoderClient &client, InputStream &is)
 
 		/* send PCM samples to MPD */
 
-		const std::span audio{decoded, (size_t)frame_info.samples};
+		std::span audio{decoded, (size_t)frame_info.samples};
+		if (mono_to_stereo)
+			audio = pcm_convert_channels_float(pcm_buffer, 2, 1, audio);
+		else if (IsSupportedChannelLayout(frame_info))
+			audio = FaadToFlacChannelOrder(pcm_buffer, audio,
+						       frame_info.channels);
 
 		cmd = client.SubmitAudio(is, audio, kbit_rate);
 	} while (cmd != DecoderCommand::STOP);
@@ -418,8 +524,7 @@ FaadDecodeStream(DecoderClient &client, InputStream &is)
 static auto
 ScanFaadSong(InputStream &is) noexcept
 {
-	DecoderBuffer buffer(nullptr, is,
-			     FAAD_MIN_STREAMSIZE * MAX_CHANNELS);
+	DecoderBuffer buffer(nullptr, is, FAAD_BUFFER_SIZE);
 	return ScanFaadSong(buffer, is);
 }
 
@@ -442,7 +547,10 @@ static constexpr const char *faad_mime_types[] = {
 	"audio/aac", "audio/aacp", nullptr
 };
 
-constexpr DecoderPlugin faad_decoder_plugin =
-	DecoderPlugin("faad", FaadDecodeStream, FaadScanStream)
-	.WithSuffixes(faad_suffixes)
-	.WithMimeTypes(faad_mime_types);
+constexpr DecoderPlugin faad_decoder_plugin{
+	.name = "faad",
+	.stream_decode = FaadDecodeStream,
+	.scan_stream = FaadScanStream,
+	.suffixes = faad_suffixes,
+	.mime_types = faad_mime_types,
+};

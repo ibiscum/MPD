@@ -6,6 +6,7 @@
 #include "input/InputStream.hxx"
 #include "pcm/CheckAudioFormat.hxx"
 #include "tag/Handler.hxx"
+#include "util/ByteSizes.hxx"
 #include "util/ScopeExit.hxx"
 #include "util/Domain.hxx"
 #include "Log.hxx"
@@ -193,8 +194,9 @@ audiofile_stream_decode(DecoderClient &client, InputStream &is)
 	const auto audio_format = CheckAudioFormat(fh);
 	const auto total_time = audiofile_get_duration(fh);
 
-	const auto kbit_rate = (uint16_t)
-		(is.GetSize() * uint64_t(8) / total_time.ToMS());
+	const auto kbit_rate = total_time.ToMS() > 0
+		? (uint16_t)(is.GetSize() * uint64_t(8) / total_time.ToMS())
+		: uint16_t{};
 
 	const auto frame_size = (std::size_t)
 		afGetVirtualFrameSize(fh, AF_DEFAULT_TRACK, true);
@@ -203,7 +205,7 @@ audiofile_stream_decode(DecoderClient &client, InputStream &is)
 
 	DecoderCommand cmd;
 	do {
-		uint8_t chunk[8192];
+		uint8_t chunk[8_KiB];
 		const int nframes =
 			afReadFrames(fh, AF_DEFAULT_TRACK, chunk,
 				     sizeof(chunk) / frame_size);
@@ -238,10 +240,14 @@ audiofile_scan_stream(InputStream &is, TagHandler &handler)
 
 	AtScopeExit(fh) { afCloseFile(fh); };
 
-	handler.OnDuration(audiofile_get_duration(fh));
-
 	try {
-		handler.OnAudioFormat(CheckAudioFormat(fh));
+		const auto audio_format = CheckAudioFormat(fh);
+		handler.OnAudioFormat(audio_format);
+
+		/* invoke audiofile_get_duration() only after the
+		   AudioFormat has been validated, or else
+		   audiofile_get_duration() may divide by zero */
+		handler.OnDuration(audiofile_get_duration(fh));
 	} catch (...) {
 	}
 
@@ -260,9 +266,11 @@ static constexpr const char *audiofile_mime_types[] = {
 	nullptr
 };
 
-constexpr DecoderPlugin audiofile_decoder_plugin =
-	DecoderPlugin("audiofile",
-		      audiofile_stream_decode, audiofile_scan_stream)
-	.WithInit(audiofile_init)
-	.WithSuffixes(audiofile_suffixes)
-	.WithMimeTypes(audiofile_mime_types);
+constexpr DecoderPlugin audiofile_decoder_plugin{
+	.name = "audiofile",
+	.init = audiofile_init,
+	.stream_decode = audiofile_stream_decode,
+	.scan_stream = audiofile_scan_stream,
+	.suffixes = audiofile_suffixes,
+	.mime_types = audiofile_mime_types,
+};

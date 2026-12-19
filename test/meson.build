@@ -5,10 +5,18 @@ gtest_dep = dependency('gtest', main: true,
 subdir('util')
 subdir('uri')
 subdir('co')
+subdir('io')
 subdir('net')
 subdir('time')
+subdir('config')
+subdir('protocol')
 subdir('tag')
+subdir('decoder')
 subdir('playlist')
+subdir('upnp')
+subdir('alsa')
+subdir('sqlite')
+subdir('filter')
 
 executable(
   'read_conf',
@@ -35,25 +43,54 @@ test(
 )
 
 test(
-  'test_protocol',
+  'TestAsyncInputStream',
   executable(
-    'test_protocol',
-    'test_protocol.cxx',
-    '../src/protocol/ArgParser.cxx',
+    'TestAsyncInputStream',
+    'TestAsyncInputStream.cxx',
     include_directories: inc,
     dependencies: [
+      input_glue_dep,
+      event_dep,
       gtest_dep,
-      fmt_dep,
     ],
   ),
   protocol: 'gtest',
 )
 
 test(
-  'test_queue_priority',
+  'TestBufferingInputStream',
   executable(
-    'test_queue_priority',
+    'TestBufferingInputStream',
+    'TestBufferingInputStream.cxx',
+    include_directories: inc,
+    dependencies: [
+      input_glue_dep,
+      gtest_dep,
+    ],
+  ),
+  protocol: 'gtest',
+)
+
+test(
+  'TestThreadInputStream',
+  executable(
+    'TestThreadInputStream',
+    'TestThreadInputStream.cxx',
+    include_directories: inc,
+    dependencies: [
+      input_glue_dep,
+      gtest_dep,
+    ],
+  ),
+  protocol: 'gtest',
+)
+
+test(
+  'TestQueue',
+  executable(
+    'TestQueue',
     'test_queue_priority.cxx',
+    'TestIdTable.cxx',
     '../src/queue/Queue.cxx',
     include_directories: inc,
     dependencies: [
@@ -265,6 +302,25 @@ if enable_database
       db_plugins_dep,
       zlib_dep,
     ],
+  )
+
+  test(
+    'TestDatabaseLoad',
+    executable(
+      'TestDatabaseLoad',
+      'TestDatabaseLoad.cxx',
+      '../src/db/PlaylistVector.cxx',
+      '../src/SongSave.cxx',
+      '../src/TagSave.cxx',
+      include_directories: inc,
+      dependencies: [
+        fmt_dep,
+        pcm_basic_dep,
+        song_dep,
+        db_plugins_dep,
+        gtest_dep,
+      ],
+    ),
   )
 
   test(
@@ -518,6 +574,8 @@ test(
     'test_pcm_mix.cxx',
     'test_pcm_interleave.cxx',
     'test_pcm_export.cxx',
+    'test_pcm_order.cxx',
+    'test_pcm_resampler.cxx',
     include_directories: inc,
     dependencies: [
       pcm_dep,
@@ -612,6 +670,23 @@ if need_encoder
       encoder_glue_dep,
     ],
   )
+
+  if libogg_dep.found()
+    test(
+      'TestOggEncoder',
+      executable(
+        'TestOggEncoder',
+        'TestOggEncoder.cxx',
+        include_directories: inc,
+        dependencies: [
+          encoder_glue_dep,
+          libogg_dep,
+          gtest_dep,
+        ],
+      ),
+      protocol: 'gtest',
+    )
+  endif
 endif
   
 #

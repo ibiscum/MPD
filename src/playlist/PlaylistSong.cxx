@@ -64,10 +64,10 @@ playlist_check_translate_song(DetachedSong &song, std::string_view base_uri,
 		   functions */
 		base_uri = {};
 
-	const char *uri = song.GetURI();
+	std::string_view uri = song.GetURI();
 
 #ifdef _WIN32
-	if (!PathTraitsUTF8::IsAbsolute(uri) && std::strchr(uri, '\\') != nullptr) {
+	if (!PathTraitsUTF8::IsAbsolute(uri) && uri.find('\\') != uri.npos) {
 		/* Windows uses the backslash as path separator, but
 		   the MPD protocol uses the (forward) slash by
 		   definition; to allow backslashes in relative URIs
@@ -88,7 +88,7 @@ playlist_check_translate_song(DetachedSong &song, std::string_view base_uri,
 	}
 
 	/* Remove dot segments */
-	std::string new_uri = uri_squash_dot_segments(uri);
+	std::string new_uri = UriSquashDotSegments(uri);
 	song.SetURI(std::move(new_uri));
 
 	return playlist_check_load_song(song, loader);

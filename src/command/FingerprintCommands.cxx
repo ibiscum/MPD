@@ -7,11 +7,15 @@
 #include "lib/chromaprint/DecoderClient.hxx"
 #include "decoder/DecoderAPI.hxx"
 #include "decoder/DecoderList.hxx"
+#include "decoder/Memory.hxx"
 #include "storage/StorageInterface.hxx"
 #include "client/Client.hxx"
 #include "client/Response.hxx"
 #include "client/ThreadBackgroundCommand.hxx"
 #include "db/Features.hxx" // for ENABLE_DATABASE
+#include "db/DatabaseError.hxx"
+#include "db/DatabaseSong.hxx"
+#include "song/DetachedSong.hxx"
 #include "input/InputStream.hxx"
 #include "input/LocalOpen.hxx"
 #include "input/Handler.hxx"
@@ -22,6 +26,8 @@
 #include "util/MimeType.hxx"
 
 #include <fmt/format.h>
+
+#include <optional>
 
 class GetChromaprintCommand final
 	: public ThreadBackgroundCommand, ChromaprintDecoderClient, InputStreamHandler
@@ -34,12 +40,22 @@ class GetChromaprintCommand final
 
 	bool cancel = false;
 
+	std::string fingerprint;
+
+	/**
+	 * The stream loaded into memory for plugins implementing
+	 * memory_decode().
+	 */
+	DecoderMemory memory;
+
 public:
 	GetChromaprintCommand(Client &_client, std::string &&_uri,
-			      AllocatedPath &&_path)  noexcept
+			      AllocatedPath &&_path,
+			      SongTime _start_time, SongTime _end_time) noexcept
 		:ThreadBackgroundCommand(_client),
 		 uri(std::move(_uri)), path(std::move(_path))
 	{
+		SetRange(_start_time, _end_time);
 	}
 
 protected:
@@ -47,7 +63,7 @@ protected:
 
 	void SendResponse(Response &r) noexcept override {
 		r.Fmt("chromaprint: {}\n",
-		      GetFingerprint());
+		      fingerprint);
 	}
 
 	void CancelThread() noexcept override {
@@ -57,6 +73,15 @@ protected:
 	}
 
 private:
+	/**
+	 * Throw #StopDecoder if the command was cancelled.
+	 */
+	void CheckCancel() {
+		const std::lock_guard lock{mutex};
+		if (cancel)
+			throw StopDecoder();
+	}
+
 	void DecodeStream(InputStream &is, const DecoderPlugin &plugin);
 	bool DecodeStream(InputStream &is, std::string_view suffix,
 			  const DecoderPlugin &plugin);
@@ -86,11 +111,10 @@ inline void
 GetChromaprintCommand::DecodeStream(InputStream &input_stream,
 				    const DecoderPlugin &plugin)
 {
-	assert(plugin.stream_decode != nullptr);
+	assert(plugin.SupportsStreamDecode());
 	assert(input_stream.IsReady());
 
-	if (cancel)
-		throw StopDecoder();
+	CheckCancel();
 
 	/* rewind the stream, so each plugin gets a fresh start */
 	try {
@@ -98,7 +122,11 @@ GetChromaprintCommand::DecodeStream(InputStream &input_stream,
 	} catch (...) {
 	}
 
-	plugin.StreamDecode(*this, input_stream);
+	if (plugin.stream_decode != nullptr)
+		plugin.StreamDecode(*this, input_stream);
+	else if (const auto src = memory.Get(this, input_stream);
+		 !src.empty())
+		plugin.MemoryDecode(*this, src);
 }
 
 [[gnu::pure]]
@@ -106,7 +134,7 @@ static bool
 decoder_check_plugin_mime(const DecoderPlugin &plugin,
 			  const InputStream &is) noexcept
 {
-	assert(plugin.stream_decode != nullptr);
+	assert(plugin.SupportsStreamDecode());
 
 	const char *mime_type = is.GetMimeType();
 	return mime_type != nullptr &&
@@ -118,7 +146,7 @@ static bool
 decoder_check_plugin_suffix(const DecoderPlugin &plugin,
 			    std::string_view suffix) noexcept
 {
-	assert(plugin.stream_decode != nullptr);
+	assert(plugin.SupportsStreamDecode());
 
 	return !suffix.empty() && plugin.SupportsSuffix(suffix);
 }
@@ -128,7 +156,7 @@ static bool
 decoder_check_plugin(const DecoderPlugin &plugin, const InputStream &is,
 		     std::string_view suffix) noexcept
 {
-	return plugin.stream_decode != nullptr &&
+	return plugin.SupportsStreamDecode() &&
 		(decoder_check_plugin_mime(plugin, is) ||
 		 decoder_check_plugin_suffix(plugin, suffix));
 }
@@ -144,7 +172,7 @@ GetChromaprintCommand::DecodeStream(InputStream &is,
 	ChromaprintDecoderClient::Reset();
 
 	DecodeStream(is, plugin);
-	return true;
+	return IsReady();
 }
 
 inline void
@@ -191,19 +219,15 @@ GetChromaprintCommand::DecodeFile(std::string_view suffix, InputStream &is,
 	if (!plugin.SupportsSuffix(suffix))
 		return false;
 
-	{
-		const std::lock_guard protect{mutex};
-		if (cancel)
-			throw StopDecoder();
-	}
+	CheckCancel();
 
 	ChromaprintDecoderClient::Reset();
 
 	if (plugin.file_decode != nullptr) {
 		plugin.FileDecode(*this, path);
 		return IsReady();
-	} else if (plugin.stream_decode != nullptr) {
-		plugin.StreamDecode(*this, is);
+	} else if (plugin.SupportsStreamDecode()) {
+		DecodeStream(is, plugin);
 		return IsReady();
 	} else
 		return false;
@@ -244,21 +268,25 @@ GetChromaprintCommand::DecodeFile()
 
 void
 GetChromaprintCommand::Run()
-try {
-	if (!path.IsNull())
-		DecodeFile();
-	else
-		DecodeStream(*OpenUri(uri));
+{
+	try {
+		if (!path.IsNull())
+			DecodeFile();
+		else
+			DecodeStream(*OpenUri(uri));
+	} catch (StopDecoder) {
+		/* thrown by CheckCancel() or by a decoder plugin at
+		   the end of the song (e.g. Opus) */
+	}
 
 	ChromaprintDecoderClient::Finish();
-} catch (StopDecoder) {
+	fingerprint = GetFingerprint();
 }
 
 InputStreamPtr
 GetChromaprintCommand::OpenUri(std::string_view uri2)
 {
-	if (cancel)
-		throw StopDecoder();
+	CheckCancel();
 
 	auto is = InputStream::Open(uri2, mutex);
 	is->SetHandler(this);
@@ -308,6 +336,33 @@ GetChromaprintCommand::Read(InputStream &is,
 	}
 }
 
+#ifdef ENABLE_DATABASE
+
+/**
+ * Look up the song in the database.
+ *
+ * @return the song (with an absolute "real" URI) or std::nullopt if
+ * it is not in the database
+ */
+static std::optional<DetachedSong>
+LookupDatabaseSong(const Client &client, std::string_view uri)
+{
+	const auto *db = client.GetDatabase();
+	if (db == nullptr)
+		return std::nullopt;
+
+	try {
+		return DatabaseDetachSong(*db, client.GetStorage(), uri);
+	} catch (const DatabaseError &e) {
+		if (e.GetCode() == DatabaseErrorCode::NOT_FOUND)
+			return std::nullopt;
+
+		throw;
+	}
+}
+
+#endif
+
 CommandResult
 handle_getfingerprint(Client &client, Request args, Response &)
 {
@@ -320,6 +375,7 @@ handle_getfingerprint(Client &client, Request args, Response &)
 			    );
 
 	std::string uri{lu.canonical_uri};
+	SongTime start_time = SongTime::zero(), end_time = SongTime::zero();
 
 	switch (lu.type) {
 	case LocatedUri::Type::ABSOLUTE:
@@ -334,6 +390,21 @@ handle_getfingerprint(Client &client, Request args, Response &)
 			const auto *storage = client.GetStorage();
 			if (storage == nullptr)
 				throw ProtocolError(ACK_ERROR_NO_EXIST, "No database");
+
+			if (const auto song = LookupDatabaseSong(client, lu.canonical_uri)) {
+				/* this may be a "virtual" song (e.g. a CUE
+				   track) which refers to a range of another
+				   file */
+				uri = song->GetRealURI();
+				start_time = song->GetStartTime();
+				end_time = song->GetEndTime();
+
+				if (PathTraitsUTF8::IsAbsolute(uri.c_str()))
+					lu.path = AllocatedPath::FromUTF8Throw(uri);
+				else if (!UriHasScheme(uri))
+					throw ProtocolError(ACK_ERROR_NO_EXIST, "No such song");
+				break;
+			}
 
 			lu.path = storage->MapFS(lu.canonical_uri);
 			if (lu.path.IsNull()) {
@@ -350,7 +421,8 @@ handle_getfingerprint(Client &client, Request args, Response &)
 
 	auto cmd = std::make_unique<GetChromaprintCommand>(client,
 							   std::move(uri),
-							   std::move(lu.path));
+							   std::move(lu.path),
+							   start_time, end_time);
 	cmd->Start();
 	client.SetBackgroundCommand(std::move(cmd));
 	return CommandResult::BACKGROUND;
